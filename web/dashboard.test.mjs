@@ -1,0 +1,198 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+import test from 'node:test';
+import { Automation } from './automation.mjs';
+import { createDashboard } from './server.mjs';
+import { burnerAddress, signClaim } from './testnet.mjs';
+
+const TX = '0x' + 'a'.repeat(64);
+const makeKey = () => generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' });
+
+function fixture(t, upstream) {
+  const directory = mkdtempSync(join(tmpdir(), 'flop-console-test-'));
+  const runner = new Automation(directory, upstream);
+  t.after(() => {
+    runner.stop('demo');
+    runner.stop('live');
+    rmSync(directory, { recursive: true, force: true });
+  });
+  return { directory, runner };
+}
+
+async function until(predicate) {
+  for (let i = 0; i < 200; i++) {
+    const result = predicate();
+    if (result) return result;
+    await pause(10);
+  }
+  assert.fail('Condition was not reached');
+}
+
+test('mobile signature gates faucet submission and the same request survives a restart', async t => {
+  const calls = [];
+  const upstream = {
+    preflight: async () => ({ grant: 10 }),
+    submitClaim: async request => {
+      calls.push({ address: request.address, nonce: request.nonce, signature: request.signature });
+      return calls.length === 1
+        ? { stage: 'pending', tx: TX, message: 'Pending' }
+        : { stage: 'finalized', tx: TX, grant: 10 };
+    },
+  };
+  const { directory, runner } = fixture(t, upstream);
+  const key = makeKey();
+  runner.wallet(burnerAddress(key));
+  runner.start('live');
+  const approval = await until(() => runner.view('live').approval);
+  assert.equal(calls.length, 0);
+  await assert.rejects(runner.approve({ ...approval, signature: signClaim(makeKey(), approval.message) }), /does not match/);
+  await runner.approve({ ...approval, signature: signClaim(key, approval.message) });
+  await until(() => calls.length && runner.view('live').due);
+  assert.equal(runner.view('live').total.claims, 0);
+  assert.equal(runner.view('live').tx, TX);
+  runner.stop('live');
+
+  const restored = new Automation(directory, upstream);
+  t.after(() => restored.stop('live'));
+  restored.start('live');
+  await until(() => restored.view('live').status === 'Cooling down');
+  assert.deepEqual(calls[0], calls[1]);
+  assert.equal(restored.view('live').total.received, 10);
+  assert.equal(restored.view('demo').total.received, 0);
+});
+
+test('stop lets an in-flight request finish without queuing a second claim', async t => {
+  let finish;
+  const { runner } = fixture(t, {
+    preflight: async () => ({ grant: 10 }),
+    submitClaim: () => new Promise(resolve => { finish = resolve; }),
+  });
+  runner.createBurner();
+  runner.start('live');
+  await until(() => finish);
+  runner.stop('live');
+  assert.equal(runner.view('live').status, 'Stopping');
+  finish({ stage: 'finalized', tx: TX, grant: 10 });
+  await until(() => runner.view('live').status === 'Stopped');
+  assert.equal(runner.view('live').due, null);
+  assert.equal(runner.view('live').total.claims, 1);
+});
+
+test('uncertain wallet-funded inference records the channel and blocks repeat spending', async t => {
+  const { runner } = fixture(t, {
+    preflight: async () => ({ grant: 10 }),
+    submitClaim: async () => ({ stage: 'finalized', tx: TX, grant: 10 }),
+    runInference: async (_, _key, { prepare }) => {
+      await prepare({ channelId: TX, sessionSeed: 'private recovery data' });
+      throw new Error('Settlement could not be confirmed.');
+    },
+  });
+  runner.createBurner();
+  runner.configureInference({ miner: burnerAddress(makeKey()), endpoint: 'https://example.org', model: 'mining/model' });
+  runner.start('live', { infer: true, cost: 1 });
+  await until(() => runner.view('live').status === 'Needs attention');
+  const state = runner.view('live');
+  assert.equal(state.inferenceHold, TX);
+  assert.equal(state.total.inferences, 0);
+  assert.doesNotMatch(JSON.stringify(state), /private recovery data/);
+  assert.throws(() => runner.start('live', { infer: true }), /needs reconciliation/);
+});
+
+test('completed simulation respects escrow and persists lifetime stats', async t => {
+  const { directory, runner } = fixture(t);
+  runner.start('demo', { budget: 2, cost: 2, cap: 4 });
+  await until(() => runner.view('demo').stats.claims);
+  // Drive the same scheduler steps without waiting for the UI animation delay.
+  await runner.step('demo');
+  await runner.step('demo');
+  assert.equal(runner.view('demo').status, 'Completed');
+  assert.equal(runner.view('demo').stats.inferences, 1);
+  assert.equal(new Automation(directory).view('demo').total.spent, 2);
+});
+
+test('a phone link pairs once, controls the runner, and cannot access laptop settings', async t => {
+  const { runner } = fixture(t);
+  const port = 18796;
+  const mobileOrigin = 'https://laptop.example.ts.net:8443';
+  const { server, desktopUrl } = createDashboard({ automation: runner, port, mobileOrigin });
+  await new Promise(resolve => server.listen(port, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const desktop = new URL(desktopUrl);
+  const token = new URLSearchParams(desktop.hash.slice(1)).get('access');
+  const request = (path, { auth = '', origin = desktop.origin, body } = {}) => fetch(desktop.origin + '/api/' + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { Authorization: 'Bearer ' + auth, Origin: origin, 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  assert.equal((await request('state')).status, 401);
+  const { url, qr } = await (await request('phone', { auth: token, body: {} })).json();
+  assert.match(qr, /^data:image\/png;base64,/);
+  const code = new URLSearchParams(new URL(url).hash.slice(1)).get('pair');
+  const response = await request('pair', { origin: mobileOrigin, body: { code } });
+  assert.equal(response.status, 200);
+  const phoneToken = (await response.json()).token;
+  assert.equal((await request('pair', { origin: mobileOrigin, body: { code } })).status, 403);
+  assert.equal((await request('burner', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
+  assert.equal((await request('backup', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
+  assert.equal((await request('restore-preview', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
+  assert.equal((await request('start', { auth: phoneToken, origin: 'https://other.example', body: { mode: 'demo' } })).status, 403);
+  assert.equal((await request('start', { auth: phoneToken, origin: mobileOrigin, body: { mode: 'demo' } })).status, 200);
+  assert.equal((await request('stop', { auth: phoneToken, origin: mobileOrigin, body: { mode: 'demo' } })).status, 200);
+  await request('forget-phones', { auth: token, body: {} });
+  assert.equal((await request('state', { auth: phoneToken, origin: mobileOrigin })).status, 401);
+});
+
+test('wallet backups restore the same burner and live recovery data without replacing an existing wallet', async t => {
+  const original = fixture(t).runner;
+  original.createBurner();
+  original.claim.request = { address: original.address, nonce: '123', signature: 'fixture' };
+  original.db.live.total.received = 10;
+  original.save();
+  const passphrase = 'a local test backup password';
+  const backup = await original.backupWallet(passphrase);
+  assert.doesNotMatch(JSON.stringify(backup), /PRIVATE KEY|fixture/);
+  const target = fixture(t).runner;
+  const file = JSON.stringify(backup);
+  await assert.rejects(target.restoreWallet(file, 'wrong backup password'), /incorrect or.*damaged/);
+  const tampered = JSON.stringify({ ...backup, ciphertext: (backup.ciphertext[0] === 'A' ? 'B' : 'A') + backup.ciphertext.slice(1) });
+  await assert.rejects(target.restoreWallet(tampered, passphrase), /incorrect or.*damaged/);
+  assert.deepEqual(await target.restoreWallet(file, passphrase), { address: original.address });
+  assert.equal(target.hasBurner(), false);
+  await target.restoreWallet(file, passphrase, original.address);
+  const reopened = new Automation(target.directory);
+  assert.equal(reopened.address, original.address);
+  assert.equal(reopened.claim.request.nonce, '123');
+  assert.equal(reopened.view('live').total.received, 10);
+  await assert.rejects(target.restoreWallet(file, passphrase, original.address), /already has a live wallet/);
+});
+
+test('Windows awake mode requests system activity and releases it when the runner stops', async () => {
+  const [{ EventEmitter }, { PassThrough }, { WindowsAwake }] = await Promise.all([
+    import('node:events'), import('node:stream'), import('./windows-awake.mjs'),
+  ]);
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  let terminated = false;
+  child.kill = () => { terminated = true; child.emit('exit'); };
+  const power = new WindowsAwake({
+    supported: true,
+    launch: (_, args) => {
+      const code = Buffer.from(args.at(-1), 'base64').toString('utf16le');
+      assert.match(code, /2147483649/);
+      assert.match(code, /\$parent\.WaitForExit\(\)/);
+      assert.doesNotMatch(code, /ES_DISPLAY_REQUIRED/);
+      return child;
+    },
+  });
+  power.setWanted(true);
+  assert.equal(power.status, 'starting');
+  child.stdout.write('ready\r\n');
+  assert.equal(power.status, 'active');
+  power.setWanted(false);
+  assert.ok(terminated);
+  assert.equal(power.status, 'idle');
+});

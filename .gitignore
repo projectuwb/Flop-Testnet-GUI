@@ -20,3 +20,8 @@ flop-validator/
 *.tar.gz
 *.log
 .DS_Store
+
+# Browser dashboard
+web/node_modules/
+*.flop-backup
+FLOP-Console-Windows-*.zip

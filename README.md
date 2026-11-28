@@ -16,6 +16,20 @@
 
 ---
 
+## Browser app · FLOP Console
+
+1. Extract the portable Windows ZIP and double-click **Open FLOP Console.cmd**. The ZIP includes Node and the app dependencies. Minimize the launcher window to leave the runner in the background. Developer checkouts need [Node.js 22 LTS or newer](https://nodejs.org/). On macOS, use **Open FLOP Console.command**. On Linux, run `npm --prefix web ci --ignore-scripts && npm --prefix web start`.
+2. Choose **Simulation → Start** to try the claim and inference loop. On Windows, enable **Keep Windows awake while automation runs** to prevent idle system sleep during a run. The screen can turn off. Keep the laptop plugged in with the lid open. Explicit sleep, hibernation and shutdown still suspend or stop the runner.
+3. For phone control, install [Tailscale](https://tailscale.com/download) on both devices and join the same private network. Enable [MagicDNS and HTTPS certificates](https://tailscale.com/kb/1153/enabling-https) if prompted. Click **Create pairing QR** on the laptop and scan it with the phone camera. The regular mobile browser works with the laptop burner. Open the copied link in SubWallet’s in-app browser if you want to sign wallet approvals on the phone. The QR and link expire after five minutes or one use. **Disconnect paired phones** revokes existing access.
+4. For live claims, choose **Live testnet → Connect SubWallet** on the phone, select the account, and press **Start**. Select **Review and sign** when a claim is ready. The faucet requires a fresh recipient signature for each new claim. A retry after an interrupted or pending submission keeps the original nonce. For unattended claims, choose **Use laptop burner** on the laptop and control it from the paired phone. This generates a separate local testnet wallet. Its private key stays in the laptop’s user data directory, so use it for testnet only.
+5. To run wallet-funded inference, select the laptop burner and configure the independent miner’s official testnet SS58 address, HTTPS session URL and exact model slug on the laptop. On either device, select **Run capped inference with finalized grants**, set the session and escrow limits, and press **Start**. The SDK requires the miner’s registered model identity and active calibration. Testnet network fees are additional. The dashboard pauses after an uncertain settlement and preserves the channel recovery data in `~/.flop-dashboard/dashboard.json`. Keep that file and check the channel in FLOPScan before taking any recovery action.
+
+The burner, lifetime stats and recovery records live in `%USERPROFILE%\.flop-dashboard` on Windows and `~/.flop-dashboard` on macOS and Linux. Extract updates into a new app folder or replace the app files under the same user account to retain this data. On the laptop, use **Live testnet → Wallet backup and restore** to download a password-encrypted backup. It contains the burner and live recovery records. On a fresh dashboard, select the file, enter its password, and review the wallet address before restoring. Keep the backup and password in separate safe places.
+
+The phone reaches the laptop through private Tailscale Serve on port 8443. Closing the dashboard tab leaves the runner active. Restarting the service requires pairing the phone again and starting the runner. Developers can build the portable ZIP with `python3 scripts/build-windows.py --arch x64 --output FLOP-Console-Windows-x64.zip` using Python 3.11+ and npm.
+
+The faucet controls claim eligibility and rollover. Earlier activity during the unscored phase earns no rewards. The app uses the [official signed testnet claim flow](https://flop.network/llms.txt) and the [FLOP SDK’s named-miner inference flow](https://docs.flop.network/docs/sdk-references). Live inference requires a reachable miner, and SubWallet Mobile signing still needs device validation. Developers can run browser-runner tests with `npm --prefix web test`.
+
 > [!WARNING]
 > **This is an early testnet.** Test FLOP has **no monetary value**. Expect outages, upgrades and resets.
 > Use a **dedicated test wallet**, never share seeds or keystore files, and only trust official domains.

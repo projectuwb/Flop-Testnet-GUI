@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>FLOP Console</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="shell top-inner">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">↯</span><span>FLOP Console</span></div>
+      <span id="connection" class="badge">Connecting</span>
+    </div>
+  </header>
+  <main class="shell">
+    <output id="notice" class="alert bad" role="alert" hidden></output>
+    <section class="intro">
+      <div>
+        <h1>Automation</h1>
+        <p>Manage faucet claims and inference from your laptop or phone.</p>
+      </div>
+      <div class="switch" aria-label="Network mode">
+        <button id="demo" type="button" aria-pressed="true">Simulation</button>
+        <button id="live" type="button" aria-pressed="false">Live testnet</button>
+      </div>
+    </section>
+    <div class="grid">
+      <section class="card runner" aria-labelledby="runner-title">
+        <div class="section-top">
+          <div><h2 id="runner-title">Runner</h2><p id="mode-description">Test the claim and inference loop with simulated FLOP.</p></div>
+          <span id="status" class="badge">Stopped</span>
+        </div>
+        <div id="live-info" hidden>
+          <p id="wallet-status">Choose a wallet to claim test FLOP.</p>
+          <div class="buttons">
+            <button id="wallet" type="button" class="secondary">Connect SubWallet</button>
+            <button id="burner" type="button" class="secondary" hidden>Use laptop burner</button>
+          </div>
+          <details id="backup-details" hidden>
+            <summary>Wallet backup and restore</summary>
+            <p class="hint">Backups are password-encrypted and include your burner, live stats and pending recovery records. Restore into a fresh dashboard.</p>
+            <form id="backup-form" autocomplete="off" hidden>
+              <label>New backup password<input id="backup-password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+              <label>Confirm backup password<input id="backup-confirm" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+              <button class="secondary">Download wallet backup</button>
+            </form>
+            <form id="restore-form" autocomplete="off">
+              <label>Wallet backup file<input id="restore-file" type="file" accept=".flop-backup" required></label>
+              <label>Backup password<input id="restore-password" type="password" autocomplete="off" minlength="12" maxlength="256" required></label>
+              <button class="secondary">Review wallet to restore</button>
+            </form>
+            <div id="restore-preview" class="alert warn" hidden>
+              <p id="restore-address"></p>
+              <button id="restore-wallet" class="secondary" type="button">Restore this wallet</button>
+            </div>
+            <p id="backup-status" class="hint" role="status"></p>
+          </details>
+          <div id="accounts" class="buttons" hidden>
+            <select id="account" aria-label="SubWallet account"></select>
+            <button id="use-account" type="button" class="secondary">Use account</button>
+          </div>
+          <p id="inference-block" class="alert warn"></p>
+          <details id="miner-details" hidden>
+            <summary>Configure independent miner</summary>
+            <form id="miner-settings" autocomplete="off">
+              <label>Miner’s testnet SS58 address<input id="miner" required></label>
+              <label>Public HTTPS session URL<input id="endpoint" type="url" placeholder="https://…" required></label>
+              <label>Exact model slug<input id="model" required></label>
+              <button class="secondary" id="save-miner">Save miner</button>
+            </form>
+          </details>
+          <label id="inference-option" hidden><input id="infer" type="checkbox"> Run capped inference with finalized grants</label>
+        </div>
+        <form id="settings" autocomplete="off">
+          <label>Session limit<input id="cap" type="number" min="1" max="100" value="3" required></label>
+          <label>FLOP escrow per session<input id="cost" type="number" min="1" max="10" value="1" required></label>
+          <label>Run budget · FLOP<input id="budget" type="number" min="1" max="100" value="3" required></label>
+        </form>
+        <div id="approval" class="alert warn" hidden>
+          <p>Approve this claim in SubWallet to continue.</p>
+          <button id="approve" type="button" class="secondary">Review and sign</button>
+        </div>
+        <p id="issue" class="alert bad" role="alert" hidden></p>
+        <div class="runner-actions buttons">
+          <button id="start" class="primary" type="button" disabled><span aria-hidden="true">▶︎</span> Start</button>
+          <button id="stop" class="secondary" type="button" disabled><span aria-hidden="true">■</span> Stop</button>
+          <span id="next"></span>
+        </div>
+        <div id="power-controls" hidden>
+          <label id="power-option"><input id="keep-awake" type="checkbox"> Keep Windows awake while automation runs</label>
+          <p id="power-status" class="hint" role="status"></p>
+        </div>
+      </section>
+      <section class="card phone" aria-labelledby="phone-title">
+        <div class="section-top">
+          <div><h2 id="phone-title">Phone controller</h2><p id="phone-status">Pair a phone from the laptop to control this runner.</p></div>
+          <span class="device-mark" aria-hidden="true"></span>
+        </div>
+        <div id="pair-actions" hidden>
+          <button class="secondary" id="pair" type="button">Create pairing QR</button>
+          <p class="hint">Connect both devices to the same Tailscale network, then scan the QR code with your phone’s camera.</p>
+          <div id="pair-result" hidden>
+            <img id="pair-qr" alt="Scan to pair your phone" width="192" height="192">
+            <input id="pair-url" type="text" readonly aria-label="One-time phone pairing link">
+            <button id="copy" type="button" class="secondary">Copy link</button>
+          </div>
+          <button id="forget" type="button" class="text-button">Disconnect paired phones</button>
+        </div>
+      </section>
+    </div>
+    <section class="metrics" aria-labelledby="metrics-title">
+      <div class="heading-row">
+        <h2 id="metrics-title">Session statistics</h2>
+        <div class="switch" aria-label="Statistics period">
+          <button id="run-stats" type="button" aria-pressed="true">Current run</button>
+          <button id="total-stats" type="button" aria-pressed="false">Lifetime</button>
+        </div>
+      </div>
+      <div class="tiles">
+        <div class="card metric"><span>Finalized claims</span><strong id="claims">0</strong><small id="received">0 FLOP received</small></div>
+        <div class="card metric"><span>Inference sessions</span><strong id="inferences">0</strong><small id="progress-label">0 settled</small></div>
+        <div class="card metric"><span>FLOP spent</span><strong id="spent">0</strong><small id="budget-label">0 in this run</small></div>
+        <div class="card metric"><span>Issues</span><strong id="issues">0</strong><small id="issue-label">No issues recorded</small></div>
+      </div>
+    </section>
+    <section class="card activity" aria-labelledby="activity-title">
+      <div class="section-top"><div><h2 id="activity-title">Activity</h2><p id="activity-description">Recent events in simulation.</p></div></div>
+      <ul id="events"></ul>
+    </section>
+  </main>
+</body>
+</html>

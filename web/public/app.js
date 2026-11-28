@@ -1,0 +1,360 @@
+const el = id => document.getElementById(id);
+const show = (id, visible) => { el(id).hidden = !visible; };
+const text = (id, value) => { if (el(id).textContent !== value) el(id).textContent = value; };
+const time = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+const number = new Intl.NumberFormat();
+const fragment = new URLSearchParams(location.hash.slice(1));
+let token = fragment.get('access') || sessionStorage.getItem('flop-access');
+let mode = sessionStorage.getItem('flop-mode') === 'live' ? 'live' : 'demo';
+let lifetime = false;
+let snapshot, busy = false, wallet;
+let reviewedBackup;
+
+if (fragment.has('access') || fragment.has('pair')) history.replaceState(null, '', location.pathname);
+if (token) sessionStorage.setItem('flop-access', token);
+
+async function api(path, body) {
+  const headers = token ? { Authorization: 'Bearer ' + token } : {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const response = await fetch('/api/' + path, {
+    headers,
+    method: body === undefined ? 'GET' : 'POST',
+    body: body === undefined ? undefined : JSON.stringify(body),
+    cache: 'no-store',
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || 'The laptop returned an unexpected response.');
+  return data;
+}
+
+function showError(message) {
+  text('notice', message);
+  show('notice', true);
+}
+
+function switchMode(nextMode) {
+  mode = nextMode;
+  sessionStorage.setItem('flop-mode', mode);
+  show('accounts', false);
+  show('notice', false);
+  render();
+}
+
+function events(items) {
+  const list = el('events');
+  list.replaceChildren();
+  if (!items.length) {
+    const empty = document.createElement('li');
+    empty.className = 'empty';
+    empty.textContent = 'Activity will appear when you start a run.';
+    list.append(empty);
+    return;
+  }
+  for (const event of items.slice(0, 10)) {
+    const line = document.createElement('li');
+    const label = document.createElement('span');
+    label.className = 'event-message ' + event.level;
+    label.textContent = event.message;
+    if (event.tx) {
+      const link = document.createElement('a');
+      link.href = 'https://testnet.flopscan.io/extrinsic/' + encodeURIComponent(event.tx);
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = 'View transaction';
+      label.append(' ', link);
+    }
+    const when = document.createElement('time');
+    when.dateTime = new Date(event.time).toISOString();
+    when.textContent = time.format(event.time);
+    line.append(label, when);
+    list.append(line);
+  }
+}
+
+function render() {
+  el('demo').setAttribute('aria-pressed', String(mode === 'demo'));
+  el('live').setAttribute('aria-pressed', String(mode === 'live'));
+  el('run-stats').setAttribute('aria-pressed', String(!lifetime));
+  el('total-stats').setAttribute('aria-pressed', String(lifetime));
+  show('settings', mode === 'demo' || (mode === 'live' && el('infer').checked && !!snapshot?.live.inference && !snapshot.live.inferenceHold && snapshot.live.wallet?.kind === 'laptop'));
+  show('live-info', mode === 'live');
+  text('mode-description', mode === 'demo'
+    ? 'Test the claim and inference loop with simulated FLOP.'
+    : 'Claim test FLOP through the official faucet.');
+  if (!snapshot) return;
+  const power = snapshot.power;
+  show('power-controls', power.supported && (snapshot.desktop || power.enabled));
+  show('power-option', snapshot.desktop);
+  el('keep-awake').checked = power.enabled;
+  el('keep-awake').disabled = busy;
+  const powerMessages = {
+    idle: power.enabled ? 'Windows will stay awake when the runner starts.' : '',
+    starting: 'Requesting Windows awake mode…',
+    active: 'Windows awake mode is active. Your screen can turn off.',
+    failed: 'Windows awake mode failed. Use Windows power settings to keep the laptop awake.',
+  };
+  text('power-status', powerMessages[power.status]);
+  el('power-status').classList.toggle('bad', power.status === 'failed');
+  const state = snapshot[mode];
+  const stats = lifetime ? state.total : state.stats;
+  text('status', state.status);
+  el('status').className = 'badge ' + (state.issue ? 'bad' : state.approval ? 'warn' : state.active ? 'good' : '');
+  show('issue', !!state.issue);
+  text('issue', state.issue || '');
+  show('approval', !!state.approval);
+  el('approve').disabled = busy || !state.approval;
+  const configured = !!state.wallet;
+  const walletLabel = state.wallet?.kind === 'laptop' ? 'Laptop burner' : 'SubWallet';
+  text('wallet-status', configured ? walletLabel + ' · ' + state.wallet.address : 'Choose a wallet to claim test FLOP.');
+  const locked = busy || state.active || state.busy;
+  const canInfer = state.wallet?.kind === 'laptop' && state.inference && !state.inferenceHold;
+  if (!canInfer && mode === 'live') el('infer').checked = false;
+  show('miner-details', snapshot.desktop && mode === 'live' && state.wallet?.kind === 'laptop');
+  show('inference-option', !!canInfer);
+  el('infer').disabled = locked;
+  const inferenceNote = state.inferenceHold
+    ? 'Spending paused. Review channel ' + state.inferenceHold + ' before proceeding.'
+    : state.wallet?.kind === 'mobile'
+      ? 'SubWallet signs faucet claims. Automated inference uses the separate laptop burner.'
+      : state.inference
+        ? 'Model ' + state.inference.model + ' · the SDK verifies the miner before spending. Testnet network fees are separate from escrow.'
+        : 'Live inference needs a reachable independent testnet miner and its exact model. Until one is configured, this runner only handles claims.';
+  text('inference-block', inferenceNote);
+  for (const input of el('miner-settings').elements) input.disabled = locked;
+  if (state.inference && !el('miner-details').open) {
+    for (const id of ['miner', 'endpoint', 'model']) el(id).value = state.inference[id];
+  }
+  el('wallet').disabled = locked;
+  el('use-account').disabled = locked;
+  el('burner').disabled = locked;
+  show('burner', snapshot.desktop);
+  show('backup-details', snapshot.desktop && mode === 'live');
+  show('backup-form', snapshot.hasBurner);
+  for (const id of ['backup-form', 'restore-form']) {
+    for (const input of el(id).elements) input.disabled = locked;
+  }
+  el('restore-wallet').disabled = locked;
+  show('pair-actions', snapshot.desktop);
+  text('phone-status', snapshot.desktop
+    ? 'Give your phone private access to this laptop’s dashboard.'
+    : 'Paired to the laptop. Keep the laptop awake to run automation.');
+  el('start').disabled = locked || (mode === 'live' && !configured);
+  el('stop').disabled = busy || !state.active;
+  for (const input of el('settings').elements) input.disabled = locked;
+  text('next', state.due && mode === 'live' ? 'Next check ' + time.format(state.due) : '');
+  text('claims', number.format(stats.claims));
+  text('received', number.format(stats.received) + ' FLOP received');
+  text('inferences', number.format(stats.inferences));
+  text('progress-label', !lifetime && state.options ? 'of ' + state.options.cap + ' planned' : 'Completed');
+  text('spent', number.format(stats.spent));
+  text('budget-label', !lifetime && state.options ? 'of ' + state.options.budget + ' FLOP budget' : lifetime ? 'Across all runs' : 'In this run');
+  text('issues', number.format(stats.issues));
+  text('issue-label', stats.issues ? 'See activity for details' : 'No issues recorded');
+  text('activity-description', mode === 'demo' ? 'Recent events in simulation.' : 'Recent events on live testnet.');
+  events(state.events);
+}
+
+async function refresh() {
+  const data = await api('state');
+  snapshot = data;
+  text('connection', snapshot.desktop ? 'Laptop connected' : 'Phone paired');
+  el('connection').className = 'badge good';
+  render();
+}
+
+function act(task) {
+  return async () => {
+    if (busy) return;
+    busy = true;
+    show('notice', false);
+    render();
+    try {
+      await task();
+      await refresh();
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      busy = false;
+      render();
+    }
+  };
+}
+
+async function subwallet() {
+  if (!isSecureContext) throw new Error('Use the private HTTPS pairing link on your phone.');
+  if (wallet) return wallet;
+  const name = Object.keys(window.injectedWeb3 ?? {}).find(source => /subwallet/i.test(source));
+  if (!name) throw new Error('Open this paired dashboard in SubWallet’s in-app browser to connect or sign.');
+  wallet = await window.injectedWeb3[name].enable('FLOP Console');
+  return wallet;
+}
+
+el('demo').onclick = () => switchMode('demo');
+el('live').onclick = () => switchMode('live');
+el('run-stats').onclick = () => { lifetime = false; render(); };
+el('total-stats').onclick = () => { lifetime = true; render(); };
+el('settings').onsubmit = event => event.preventDefault();
+el('keep-awake').onchange = () => {
+  const enabled = el('keep-awake').checked;
+  void act(() => api('power', { enabled }))();
+};
+el('backup-form').onsubmit = event => {
+  event.preventDefault();
+  void act(async () => {
+    text('backup-status', '');
+    const password = el('backup-password').value;
+    if (password !== el('backup-confirm').value) throw new Error('The backup passwords do not match.');
+    try {
+      const result = await api('backup', { password });
+      const url = URL.createObjectURL(new Blob([JSON.stringify(result)], { type: 'application/octet-stream' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'FLOP-Console-wallet.flop-backup';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      text('backup-status', 'Encrypted backup downloaded. Keep the password somewhere separate from the file.');
+    } finally {
+      el('backup-form').reset();
+    }
+  })();
+};
+function clearRestorePreview() {
+  reviewedBackup = undefined;
+  show('restore-preview', false);
+}
+el('restore-file').onchange = clearRestorePreview;
+el('restore-password').oninput = clearRestorePreview;
+el('restore-form').onsubmit = event => {
+  event.preventDefault();
+  void act(async () => {
+    clearRestorePreview();
+    text('backup-status', '');
+    const selected = el('restore-file').files[0];
+    if (!selected || selected.size > 4 * 1024 * 1024) throw new Error('Choose a FLOP Console wallet backup up to 4 MB.');
+    const file = await selected.text();
+    const { address } = await api('restore-preview', { file, password: el('restore-password').value });
+    reviewedBackup = { file, address };
+    text('restore-address', 'Wallet address ' + address);
+    show('restore-preview', true);
+  })();
+};
+el('restore-wallet').onclick = act(async () => {
+  if (!reviewedBackup) return;
+  const password = el('restore-password').value;
+  try {
+    await api('restore', { ...reviewedBackup, password });
+    text('backup-status', 'Wallet and live recovery records restored.');
+  } finally {
+    el('restore-form').reset();
+    clearRestorePreview();
+  }
+});
+el('infer').onchange = render;
+el('miner-settings').onsubmit = event => {
+  event.preventDefault();
+  void act(async () => {
+    await api('inference', {
+      miner: el('miner').value.trim(), endpoint: el('endpoint').value.trim(), model: el('model').value.trim(),
+    });
+    el('miner-details').open = false;
+  })();
+};
+
+el('start').onclick = act(async () => {
+  if (!el('settings').hidden && !el('settings').reportValidity()) return;
+  await api('start', { mode, options: {
+    cap: el('cap').value, cost: el('cost').value, budget: el('budget').value, infer: !el('inference-option').hidden && el('infer').checked,
+  } });
+});
+el('stop').onclick = act(() => api('stop', { mode }));
+el('burner').onclick = act(() => {
+  const accepted = confirm('Use a separate testnet wallet generated on this laptop? Claims go to that wallet. Its local private key stays on the laptop so future faucet requests can be signed automatically.');
+  if (accepted) return api('burner', {});
+});
+el('wallet').onclick = act(async () => {
+  const injected = await subwallet();
+  const accounts = (await injected.accounts.get()).filter(account => typeof account.address === 'string' &&
+    /^[1-9A-HJ-NP-Za-km-z]{46,50}$/.test(account.address));
+  if (!accounts.length) throw new Error('No Substrate accounts were shared. Allow a testnet account in SubWallet.');
+  if (accounts.length === 1) {
+    await api('wallet', { address: accounts[0].address });
+    return;
+  }
+  el('account').replaceChildren(...accounts.map(account => new Option(
+    (account.name ?? 'Account') + ' · ' + account.address.slice(0, 9) + '…', account.address,
+  )));
+  show('accounts', true);
+});
+el('use-account').onclick = act(async () => {
+  await api('wallet', { address: el('account').value });
+  show('accounts', false);
+});
+el('approve').onclick = act(async () => {
+  const approval = snapshot.live.approval;
+  if (!approval) return;
+  const injected = await subwallet();
+  if (!injected.signer?.signRaw) throw new Error('This SubWallet account cannot sign a faucet message.');
+  const signed = await injected.signer.signRaw({
+    address: approval.address,
+    data: '0x' + Array.from(new TextEncoder().encode(approval.message), byte => byte.toString(16).padStart(2, '0')).join(''),
+    type: 'bytes',
+  });
+  await api('approve', { address: approval.address, nonce: approval.nonce, signature: signed.signature });
+});
+el('pair').onclick = act(async () => {
+  el('pair').disabled = true;
+  text('pair', 'Creating link…');
+  try {
+    const { url, qr } = await api('phone', {});
+    el('pair-url').value = url;
+    el('pair-qr').src = qr;
+    show('pair-result', true);
+    text('copy', 'Copy link');
+  } finally {
+    el('pair').disabled = false;
+    text('pair', 'Create pairing QR');
+  }
+});
+el('forget').onclick = act(async () => {
+  await api('forget-phones', {});
+  show('pair-result', false);
+  el('pair-url').value = '';
+  el('pair-qr').removeAttribute('src');
+});
+el('copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(el('pair-url').value);
+    text('copy', 'Copied');
+  } catch {
+    el('pair-url').select();
+  }
+};
+
+async function monitor() {
+  try {
+    if (fragment.has('pair')) {
+      const pair = await api('pair', { code: fragment.get('pair') });
+      fragment.delete('pair');
+      token = pair.token;
+      sessionStorage.setItem('flop-access', token);
+    }
+    await refresh();
+    if (el('notice').dataset.disconnect === 'true') {
+      delete el('notice').dataset.disconnect;
+      show('notice', false);
+    }
+  } catch (error) {
+    text('connection', 'Disconnected');
+    el('connection').className = 'badge bad';
+    el('notice').dataset.disconnect = 'true';
+    showError(error.message === 'Failed to fetch'
+      ? 'The laptop dashboard is unreachable. Make sure the laptop is awake.'
+      : error.message);
+    for (const id of ['start', 'stop', 'approve', 'wallet', 'burner', 'use-account']) el(id).disabled = true;
+  } finally {
+    setTimeout(monitor, 2000);
+  }
+}
+
+render();
+void monitor();
