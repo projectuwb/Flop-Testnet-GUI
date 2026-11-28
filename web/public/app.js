@@ -85,7 +85,7 @@ function render() {
   const power = snapshot.power;
   show('power-controls', power.supported && (snapshot.desktop || power.enabled));
   show('power-option', snapshot.desktop);
-  el('keep-awake').checked = power.enabled;
+  if (!busy) el('keep-awake').checked = power.enabled;
   el('keep-awake').disabled = busy;
   const powerMessages = {
     idle: power.enabled ? 'Windows will stay awake when the runner starts.' : '',
