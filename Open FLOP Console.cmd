@@ -1,4 +1,7 @@
 @echo off
+setlocal
+set "NODE_USE_SYSTEM_CA=1"
+set "NODE_USE_ENV_PROXY=1"
 cd /d "%~dp0"
 if exist "runtime\node.exe" goto launchPortable
 where node >nul 2>nul || goto nodeRequired

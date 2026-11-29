@@ -1,32 +1,44 @@
-import { createPrivateKey, generateKeyPairSync } from 'node:crypto';
+import { createHash, createPrivateKey, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { inferenceSettings, runInference } from './inference.mjs';
+import { createGateway, gatewayCredential } from './gateway.mjs';
 import { decryptBackup, encryptBackup } from './wallet-backup.mjs';
 import {
   accountBytes, burnerAddress, challenge, COOLDOWN, preflight, signClaim, submitClaim,
-  validateMobileSignature,
+  TestnetError, validateMobileSignature,
 } from './testnet.mjs';
 
 const RETRY_PENDING = 60_000;
+const RETRY_ENROLLMENT = 300_000;
 const FINALITY_CHECK_LIMIT = 10;
-const emptyStats = () => ({ claims: 0, received: 0, inferences: 0, spent: 0, issues: 0 });
-const demoDelay = 1600;
+const emptyStats = () => ({ claims: 0, received: 0, inferences: 0, spent: 0, gatewaySpent: 0, issues: 0 });
+const TESTNET_STEPS = {
+  wallet: 'Wallet', rpc: 'Testnet RPC', faucet: 'Faucet', claim: 'Submit claim',
+  finality: 'Claim confirmation', inference: 'Inference', receipt: 'Inference settlement',
+};
+const credentialId = key => createHash('sha256').update(key).digest('hex');
 
 export class Automation {
-  constructor(directory, upstream = { preflight, submitClaim, runInference }) {
+  constructor(directory, upstream = { preflight, submitClaim, runInference }, gateway = createGateway()) {
     mkdirSync(directory, { mode: 0o700, recursive: true });
     this.directory = directory;
     this.file = join(directory, 'dashboard.json');
     this.keyFile = join(directory, 'testnet-burner.pem');
+    this.gatewayFile = join(directory, 'testnet-gateway.json');
+    this.gateway = gateway;
     this.upstream = upstream;
     this.db = existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : {
-      demo: { total: emptyStats(), events: [] },
       live: { total: emptyStats(), events: [], claims: {} },
     };
-    this.runs = Object.fromEntries(['demo', 'live'].map(mode => [mode, {
-      active: false, busy: false, status: 'Stopped', stats: emptyStats(),
-    }]));
+    this.db.live.total = { ...emptyStats(), ...this.db.live.total };
+    this.runs = { live: { active: false, busy: false, status: 'Stopped', stats: emptyStats() } };
+  }
+
+  report(id, state, detail, code) {
+    const run = this.runs.live;
+    run.steps ??= {};
+    run.steps[id] = { state, detail, code };
   }
 
   save() {
@@ -106,6 +118,69 @@ export class Automation {
     return existsSync(this.keyFile);
   }
 
+  async exportKeystore(password) {
+    if (typeof password !== 'string' || [...password].length < 12 || Buffer.byteLength(password) > 1024) {
+      throw new Error('Use an export password of at least 12 characters.');
+    }
+    const [{ Keyring }, { cryptoWaitReady }] = await Promise.all([
+      import('@polkadot/keyring'), import('@polkadot/util-crypto'),
+    ]);
+    await cryptoWaitReady();
+    const source = this.readBurner();
+    const seed = Buffer.from(createPrivateKey(source).export({ format: 'jwk' }).d, 'base64url');
+    const pair = new Keyring({ type: 'ed25519', ss58Format: 42 }).addFromSeed(seed);
+    try {
+      if (pair.address !== burnerAddress(source)) throw new Error('The exported key did not match the laptop burner.');
+      return pair.toJson(password);
+    } finally {
+      pair.lock();
+      seed.fill(0);
+      source.fill(0);
+    }
+  }
+
+  readGateway() {
+    if (!existsSync(this.gatewayFile)) return null;
+    const file = lstatSync(this.gatewayFile);
+    if (!file.isFile() || (process.platform !== 'win32' && file.mode & 0o077)) {
+      throw new Error('The testnet gateway credential file must be private.');
+    }
+    const saved = JSON.parse(readFileSync(this.gatewayFile, 'utf8'));
+    return saved.address === this.address ? gatewayCredential(saved.key, saved.model) : null;
+  }
+
+  saveGateway(config) {
+    this.assertPrivateDirectory();
+    const temp = this.gatewayFile + '.' + randomUUID();
+    writeFileSync(temp, JSON.stringify({ ...config, address: this.address }), { flag: 'wx', mode: 0o600, flush: true });
+    renameSync(temp, this.gatewayFile);
+    this.db.live.gatewayModel = { address: this.address, model: config.model };
+    this.save();
+  }
+
+  async configureGateway(body) {
+    const run = this.runs.live;
+    if (run.active || run.busy || run.configuring) {
+      throw new Error('Stop the testnet runner before changing the key.');
+    }
+    if (this.db.live.wallet?.kind !== 'laptop') throw new Error('Select the laptop burner first.');
+    const config = gatewayCredential(body.key, body.model);
+    const pending = this.claim?.gatewayRequest;
+    if (pending && (pending.model !== config.model || pending.credentialId !== credentialId(config.key))) {
+      throw new Error('A pending gateway request can be recovered only with its original key and model.');
+    }
+    const address = this.address;
+    run.configuring = true;
+    try {
+      await this.gateway.discover();
+      if (!pending) await this.gateway.inspect(config);
+      if (address !== this.address) throw new Error('The selected wallet changed while the key was checked.');
+      this.saveGateway(config);
+    } finally {
+      run.configuring = false;
+    }
+  }
+
   get keepAwake() {
     return this.db.keepAwake === true;
   }
@@ -130,7 +205,8 @@ export class Automation {
       address = burnerAddress(payload.privateKey);
       const { live } = payload;
       const stats = live.total;
-      if (!Object.keys(emptyStats()).every(name => Number.isFinite(stats[name]) && stats[name] >= 0) ||
+      if (!Object.keys(emptyStats()).filter(name => name !== 'gatewaySpent').every(name => Number.isFinite(stats[name]) && stats[name] >= 0) ||
+          (stats.gatewaySpent !== undefined && !(Number.isFinite(stats.gatewaySpent) && stats.gatewaySpent >= 0)) ||
           !Array.isArray(live.events) || !live.claims || typeof live.claims !== 'object' || Array.isArray(live.claims)) {
         throw new Error('Invalid recovery records');
       }
@@ -150,7 +226,7 @@ export class Automation {
     if (!this.hasBurner()) {
       writeFileSync(this.keyFile, key.export({ type: 'pkcs8', format: 'pem' }), { flag: 'wx', mode: 0o600, flush: true });
     }
-    this.db.live = { ...payload.live, wallet: { address, kind: 'laptop' } };
+    this.db.live = { ...payload.live, total: { ...emptyStats(), ...payload.live.total }, wallet: { address, kind: 'laptop' } };
     try {
       this.save();
     } catch (error) {
@@ -167,12 +243,17 @@ export class Automation {
   }
 
   view(mode) {
-    const { busy, active, status, stats, issue, started, due, options } = this.runs[mode];
+    const { busy, active, status, stats, issue, issueCode, started, due, options, steps } = this.runs[mode];
     const { total, events, wallet } = this.db[mode];
     const claim = mode === 'live' ? this.claim : null;
     const request = claim?.request;
     return {
-      mode, busy, active, status, stats, issue, started, due, options, total, events, wallet,
+      mode, busy, active, status, stats, issue, issueCode, started, due, options, total, events, wallet,
+      gatewayModel: this.db.live.gatewayModel?.address === this.address && existsSync(this.gatewayFile) ? this.db.live.gatewayModel.model : null,
+      gatewayPending: !!claim?.gatewayRequest,
+      steps: Object.entries(TESTNET_STEPS).map(([id, label]) => ({
+        id, label, state: 'waiting', ...steps?.[id],
+      })),
       inference: mode === 'live' ? this.db.live.inference : null,
       inferenceHold: claim?.inference?.intent.channelId ?? null,
       approval: mode === 'live' && active && status === 'Awaiting wallet' && request && !request.signature
@@ -185,28 +266,35 @@ export class Automation {
 
   start(mode, options = {}) {
     const run = this.runs[mode];
-    if (run.active || run.busy) throw new Error('The runner is already active or stopping.');
+    if (run.active || run.busy || run.configuring) throw new Error('The runner is already active, stopping, or configuring.');
     if (mode === 'live' && !this.address) throw new Error('Connect a SubWallet account or select the laptop burner first.');
     const cap = Number(options.cap ?? 3);
     const cost = Number(options.cost ?? 1);
     const budget = Number(options.budget ?? 3);
-    const infer = mode === 'live' && options.infer === true;
-    if (infer && (this.db.live.wallet.kind !== 'laptop' || !this.db.live.inference)) {
-      throw new Error('Wallet-funded inference needs the laptop burner and an independent testnet miner configured on the laptop.');
+    const infer = options.infer === true;
+    const route = options.route ?? (this.db.live.inference ? 'direct' : 'gateway');
+    if (!['gateway', 'direct'].includes(route)) throw new Error('Choose a supported inference route.');
+    if (infer && (this.db.live.wallet.kind !== 'laptop' || (route === 'direct' && !this.db.live.inference))) {
+      throw new Error('Select the laptop burner and configure your inference route before starting.');
     }
     if (infer && this.claim.inference) {
       throw new Error('The prior inference channel needs reconciliation before the app can spend again.');
     }
-    if ((mode === 'demo' || infer) && (![cap, cost, budget].every(Number.isSafeInteger) ||
+    if (infer && route !== 'gateway' && this.claim.gatewayRequest) {
+      throw new Error('Resume the gateway route to reconcile its pending request before using a direct miner.');
+    }
+    if (infer && (![cap, cost, budget].every(Number.isSafeInteger) ||
         cap < 1 || cap > 100 || cost < 1 || cost > 10 || budget < cost || budget > 100)) {
       throw new Error('Use whole numbers. Sessions 1–100, per session 1–10 FLOP, and budget up to 100 FLOP.');
     }
     Object.assign(run, {
       active: true, status: 'Starting', started: Date.now(), stats: emptyStats(), issue: null,
-      pendingChecks: 0, reserved: 0,
-      options: mode === 'demo' || infer ? { cap, cost, budget, infer } : null,
+      pendingChecks: 0, gatewayChecks: 0, reserved: 0, issueCode: null, steps: {},
+      options: infer ? { cap, cost, budget, infer, route } : null,
     });
-    this.record(mode, 'info', mode === 'demo' ? 'Simulation started.' : 'Testnet claim monitoring started.');
+    this.report('wallet', 'done', this.db.live.wallet.kind === 'laptop' ? 'Laptop burner selected' : 'SubWallet selected');
+    if (!infer) this.report('inference', 'skipped', 'This run only claims test FLOP.');
+    this.record(mode, 'info', 'Testnet claim monitoring started.');
     this.schedule(mode, 0);
   }
 
@@ -230,11 +318,25 @@ export class Automation {
     run.busy = true;
     run.due = null;
     try {
-      if (mode === 'demo') this.demoStep(run);
-      else await this.liveStep(run);
+      await this.liveStep(run);
     } catch (error) {
-      run.issue = error.message;
-      this.record(mode, 'error', error.message);
+      const description = error.path
+        ? 'Could not read or save the local runner data (' + error.code + ').'
+        : String(error.message).replace(/flop_[A-Za-z0-9_-]{12,512}/g, '[gateway key removed]');
+      const firstReport = run.issue !== description;
+      run.issue = description;
+      run.issueCode = error.code ?? null;
+      if (run.active && ['GATEWAY_ENROLLMENT_UNAVAILABLE', 'GATEWAY_UNAVAILABLE'].includes(error.code)) {
+        if (firstReport) this.record(mode, 'error', description);
+        this.report('inference', 'waiting', description, error.code);
+        run.status = error.code === 'GATEWAY_UNAVAILABLE' ? 'Waiting for gateway' : 'Waiting for gateway enrollment';
+        this.schedule('live', RETRY_ENROLLMENT);
+        return;
+      }
+      for (const [id, stage] of Object.entries(run.steps ?? {})) {
+        if (stage.state === 'working') this.report(id, 'failed', description, error.code);
+      }
+      this.record(mode, 'error', description);
       this.stop(mode, 'Needs attention');
     } finally {
       run.busy = false;
@@ -245,49 +347,43 @@ export class Automation {
     }
   }
 
-  demoStep(run) {
-    const { cap, cost, budget } = run.options;
-    const { stats } = run;
-    if (stats.claims === 0) {
-      run.status = 'Simulating inference';
-      this.record('demo', 'success', 'Simulated faucet grant · 10 FLOP', s => { s.claims++; s.received += 10; });
-    } else if (stats.inferences >= cap || stats.spent + cost > Math.min(stats.received, budget)) {
-      this.record('demo', 'info', 'Run completed at the session, balance, or spend limit.');
-      this.stop('demo', 'Completed');
-      return;
-    } else {
-      this.record('demo', 'success', `Simulated inference settled · ${cost} FLOP`, s => { s.inferences++; s.spent += cost; });
-    }
-    this.schedule('demo', demoDelay);
-  }
-
   async liveStep(run) {
     const claim = this.claim;
     if (run.options?.infer && !claim.request?.signature) {
-      const { cap, cost, budget } = run.options;
+      const { cap, cost, budget, route } = run.options;
+      if (route === 'gateway' && claim.gatewayRequest) {
+        await this.reconcileGateway(run, claim);
+        return;
+      }
       if (run.stats.inferences >= cap || run.reserved + cost > budget) {
         this.record('live', 'info', 'The inference session limit or escrow budget was reached.');
         this.stop('live', 'Completed');
         return;
       }
-      if ((claim.grantRemaining ?? 0) >= cost) {
+      if (route === 'gateway' && (claim.grantRemaining > 0 || this.readGateway())) {
+        await this.inferWithGateway(run, claim);
+        return;
+      }
+      if (route === 'direct' && (claim.grantRemaining ?? 0) >= cost) {
         await this.infer(run, claim);
         return;
       }
     }
     if (claim.next && claim.next > Date.now() && !claim.request?.signature) {
       run.status = 'Cooling down';
+      if (!run.steps?.claim) this.report('claim', 'waiting', 'Waiting until the faucet allows another claim.');
       this.schedule('live', claim.next - Date.now());
       return;
     }
     run.status = 'Verifying faucet';
-    const availability = await this.upstream.preflight(!!claim.request?.submitted);
+    const availability = await this.upstream.preflight(!!claim.request?.submitted, this.report.bind(this));
     if (!run.active) return;
     if (availability.wait) {
       const message = 'The faucet is temporarily closed. The laptop will check again in five minutes.';
       if (run.issue !== message) this.record('live', 'error', message);
       run.issue = message;
       run.status = 'Waiting for faucet';
+      this.report('faucet', 'waiting', message);
       this.schedule('live', availability.wait);
       return;
     }
@@ -308,11 +404,15 @@ export class Automation {
     }
     if (!request.signature) {
       run.issue = null;
+      run.issueCode = null;
       run.status = 'Awaiting wallet';
+      this.report('claim', 'waiting', 'Review and sign this claim in SubWallet.');
       return;
     }
     run.status = request.tx ? 'Checking finality' : 'Submitting claim';
     const resuming = request.submitted || request.reportedPending;
+    this.report(resuming ? 'finality' : 'claim', 'working',
+      resuming ? 'Checking the original signed request' : 'Sending the signed claim to the faucet');
     request.submitted = true;
     this.save();
     const result = await this.upstream.submitClaim(request);
@@ -325,7 +425,10 @@ export class Automation {
       claim.next = Date.now() + COOLDOWN;
       claim.grantRemaining = grant;
       run.issue = null;
+      run.issueCode = null;
       run.status = 'Cooling down';
+      this.report('claim', 'done', 'Faucet accepted the signed claim.');
+      this.report('finality', 'done', `Faucet reported a finalized grant of ${grant} test FLOP.`);
       this.record('live', 'success', 'Faucet reported a finalized grant.', s => { s.claims++; s.received += grant; }, tx);
       this.schedule('live', run.options?.infer ? 0 : COOLDOWN);
       return;
@@ -334,9 +437,13 @@ export class Automation {
       run.issue = result.stage === 'pending'
         ? result.message : 'The original request is still unresolved. The app will keep its nonce.';
       run.status = 'Checking finality';
+      run.issueCode = result.code ?? null;
+      this.report('claim', request.tx ? 'done' : 'waiting', request.tx ? 'The faucet issued a transaction.' : 'Preserving the signed claim while the outcome is unknown.');
+      this.report('finality', 'waiting', run.issue, run.issueCode);
       run.pendingChecks = (run.pendingChecks ?? 0) + 1;
       if (run.pendingChecks >= FINALITY_CHECK_LIMIT) {
         run.issue = 'Finality is still unknown. Start again to check the original request.';
+        this.report('finality', 'failed', run.issue, run.issueCode);
         this.record('live', 'error', run.issue, undefined, request.tx);
         this.stop('live', 'Needs attention');
         return;
@@ -352,12 +459,15 @@ export class Automation {
     }
     delete claim.request;
     run.issue = result.message;
+    run.issueCode = result.code ?? null;
     if (result.stage === 'cooldown') {
       claim.next = Date.now() + result.delay;
       run.status = 'Cooling down';
+      this.report('claim', 'waiting', result.message, result.code);
       this.record('live', 'info', result.message);
       this.schedule('live', result.delay);
     } else {
+      this.report('claim', 'failed', result.message, result.code);
       this.record('live', 'error', result.message);
       this.stop('live', 'Needs attention');
     }
@@ -366,6 +476,7 @@ export class Automation {
   async infer(run, claim) {
     const { cost } = run.options;
     run.status = 'Verifying miner and running inference';
+    this.report('inference', 'working', 'Verifying the configured miner and on-chain testnet balance');
     const key = this.readBurner();
     if (burnerAddress(key) !== this.address) throw new Error('The selected burner does not match the local key.');
     const result = await this.upstream.runInference(this.db.live.inference, key, {
@@ -377,18 +488,97 @@ export class Automation {
         claim.grantRemaining -= cost;
         run.reserved += cost;
         this.save();
+        this.report('inference', 'working', 'Opened the durable request. Waiting for verified output.');
       },
       verify: async (receipt, settlement) => {
         claim.inference.verified = { receipt, settlement };
         this.save();
+        this.report('inference', 'done', 'Miner output verified.');
+        this.report('receipt', 'working', 'Waiting for settlement');
       },
     });
     if (!result) return;
     delete claim.inference;
+    this.report('receipt', 'done', 'Wallet-funded inference settled.');
     this.record('live', 'success', 'Verified inference settled.', s => {
       s.inferences++;
       s.spent += result.spent;
     }, result.tx);
+    this.schedule('live', 5000);
+  }
+
+  async inferWithGateway(run, claim) {
+    run.status = 'Checking inference gateway';
+    this.report('inference', 'working', 'Checking the testnet gateway and scoped credential');
+    let credential = this.readGateway();
+    if (credential) {
+      await this.gateway.discover();
+    } else {
+      credential = await this.gateway.enroll(this.address, this.readBurner(), () => run.active);
+      if (!credential) return;
+      this.saveGateway(credential);
+    }
+    const { cost } = run.options;
+    await this.gateway.inspect(credential, cost);
+    if (!run.active) return;
+    const request = { id: randomUUID(), cost, model: credential.model, credentialId: credentialId(credential.key) };
+    claim.gatewayRequest = request;
+    run.reserved += cost;
+    this.save();
+    run.status = 'Running gateway inference';
+    this.report('inference', 'working', 'Sending a capped inference request for ' + credential.model);
+    try {
+      await this.gateway.submit(credential, request);
+      run.issue = null;
+      run.issueCode = null;
+      this.report('inference', 'done', 'Gateway returned a completion. Checking its receipt.');
+    } catch (error) {
+      if (error.definitive) {
+        delete claim.gatewayRequest;
+        this.save();
+        throw error;
+      }
+      run.issue = error.message;
+      run.issueCode = error.code ?? null;
+      this.report('inference', 'waiting', 'The completion response is uncertain. Checking the original receipt.', error.code);
+    }
+    if (run.active) await this.reconcileGateway(run, claim);
+  }
+
+  async reconcileGateway(run, claim) {
+    run.status = 'Checking gateway receipt';
+    this.report('receipt', 'working', 'Looking up the original gateway inference request');
+    const credential = this.readGateway();
+    if (!credential || credential.model !== claim.gatewayRequest.model ||
+        credentialId(credential.key) !== claim.gatewayRequest.credentialId) {
+      throw new TestnetError('GATEWAY_RECEIPT_KEY_MISSING', 'The original testnet gateway credential is needed to check this request. The app has paused further spending.');
+    }
+    const result = await this.gateway.receipt(credential, claim.gatewayRequest);
+    if (result.stage === 'pending') {
+      run.gatewayChecks++;
+      if (run.gatewayChecks >= FINALITY_CHECK_LIMIT) {
+        throw new TestnetError('GATEWAY_RECEIPT_PENDING', 'The original gateway receipt is still pending. Start again to check it. The app will not submit another request while it is unresolved.');
+      }
+      this.report('receipt', 'waiting', 'No final receipt yet. Checking the same request again shortly.');
+      this.schedule('live', 8000);
+      return;
+    }
+    run.gatewayChecks = 0;
+    delete claim.gatewayRequest;
+    if (result.stage === 'released') {
+      this.save();
+      throw new TestnetError('GATEWAY_REQUEST_RELEASED', 'The gateway released this request’s reservation without reporting a settled inference.');
+    }
+    run.issue = null;
+    run.issueCode = null;
+    this.report('receipt', 'done', 'Gateway allowance settlement recorded.');
+    this.record('live', 'success', 'Gateway reported settled allowance use.', stats => {
+      if (result.completed) stats.inferences++;
+      stats.gatewaySpent += result.spent;
+    });
+    if (!result.completed) {
+      throw new TestnetError('GATEWAY_COMPLETION_UNVERIFIED', 'The gateway settled a charge but no successful completion was confirmed. The app paused before making another request.');
+    }
     this.schedule('live', 5000);
   }
 

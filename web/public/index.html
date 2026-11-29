@@ -22,18 +22,15 @@
         <h1>Automation</h1>
         <p>Manage faucet claims and inference from your laptop or phone.</p>
       </div>
-      <div class="switch" aria-label="Network mode">
-        <button id="demo" type="button" aria-pressed="true">Simulation</button>
-        <button id="live" type="button" aria-pressed="false">Live testnet</button>
-      </div>
+      <span class="badge good">FLOP testnet</span>
     </section>
     <div class="grid">
       <section class="card runner" aria-labelledby="runner-title">
         <div class="section-top">
-          <div><h2 id="runner-title">Runner</h2><p id="mode-description">Test the claim and inference loop with simulated FLOP.</p></div>
+          <div><h2 id="runner-title">Runner</h2><p>Claim test FLOP and run capped inference.</p></div>
           <span id="status" class="badge">Stopped</span>
         </div>
-        <div id="live-info" hidden>
+        <div id="live-info">
           <p id="wallet-status">Choose a wallet to claim test FLOP.</p>
           <div class="buttons">
             <button id="wallet" type="button" class="secondary">Connect SubWallet</button>
@@ -46,6 +43,12 @@
               <label>New backup password<input id="backup-password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
               <label>Confirm backup password<input id="backup-confirm" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
               <button class="secondary">Download wallet backup</button>
+            </form>
+            <form id="export-form" autocomplete="off" hidden>
+              <p class="hint">Export the burner’s private key in an encrypted Ed25519 wallet file for compatible wallets.</p>
+              <label>New keystore password<input id="export-password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+              <label>Confirm keystore password<input id="export-confirm" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+              <button class="secondary">Export encrypted private key</button>
             </form>
             <form id="restore-form" autocomplete="off">
               <label>Wallet backup file<input id="restore-file" type="file" accept=".flop-backup" required></label>
@@ -63,6 +66,14 @@
             <button id="use-account" type="button" class="secondary">Use account</button>
           </div>
           <p id="inference-block" class="alert warn"></p>
+          <details id="gateway-details" hidden>
+            <summary>Use an existing testnet gateway key</summary>
+            <form id="gateway-settings" autocomplete="off">
+              <label>FLOP gateway key<input id="gateway-key" type="password" autocomplete="off" required></label>
+              <label>Authorized model slug<input id="gateway-model" placeholder="e.g. qwen/qwen3-8b" required></label>
+              <button class="secondary" id="save-gateway">Check and save key</button>
+            </form>
+          </details>
           <details id="miner-details" hidden>
             <summary>Configure independent miner</summary>
             <form id="miner-settings" autocomplete="off">
@@ -72,11 +83,17 @@
               <button class="secondary" id="save-miner">Save miner</button>
             </form>
           </details>
-          <label id="inference-option" hidden><input id="infer" type="checkbox"> Run capped inference with finalized grants</label>
+          <label id="inference-option" hidden><input id="infer" type="checkbox"> Run capped inference</label>
+          <label id="route-option" hidden>Inference route
+            <select id="route">
+              <option value="gateway">FLOP gateway allowance</option>
+              <option value="direct">Direct miner · burner balance</option>
+            </select>
+          </label>
         </div>
         <form id="settings" autocomplete="off">
           <label>Session limit<input id="cap" type="number" min="1" max="100" value="3" required></label>
-          <label>FLOP escrow per session<input id="cost" type="number" min="1" max="10" value="1" required></label>
+          <label>FLOP cap per session<input id="cost" type="number" min="1" max="10" value="1" required></label>
           <label>Run budget · FLOP<input id="budget" type="number" min="1" max="100" value="3" required></label>
         </form>
         <div id="approval" class="alert warn" hidden>
@@ -111,6 +128,14 @@
         </div>
       </section>
     </div>
+    <section class="card progress" aria-labelledby="progress-title">
+      <div class="section-top">
+        <div><h2 id="progress-title">Run progress</h2><p id="progress-description">Start the runner to see the status of each testnet step.</p></div>
+        <button id="copy-diagnostics" class="secondary" type="button" disabled>Copy diagnostics</button>
+      </div>
+      <ol id="steps" aria-live="polite"></ol>
+      <textarea id="diagnostics" rows="6" aria-label="Copyable diagnostics" readonly hidden></textarea>
+    </section>
     <section class="metrics" aria-labelledby="metrics-title">
       <div class="heading-row">
         <h2 id="metrics-title">Session statistics</h2>
@@ -122,12 +147,13 @@
       <div class="tiles">
         <div class="card metric"><span>Finalized claims</span><strong id="claims">0</strong><small id="received">0 FLOP received</small></div>
         <div class="card metric"><span>Inference sessions</span><strong id="inferences">0</strong><small id="progress-label">0 settled</small></div>
-        <div class="card metric"><span>FLOP spent</span><strong id="spent">0</strong><small id="budget-label">0 in this run</small></div>
+        <div class="card metric"><span>Burner FLOP spent</span><strong id="spent">0</strong><small id="budget-label">From the burner wallet</small></div>
+        <div class="card metric"><span>Gateway FLOP used</span><strong id="gateway-spent">0</strong><small>From the gateway allowance</small></div>
         <div class="card metric"><span>Issues</span><strong id="issues">0</strong><small id="issue-label">No issues recorded</small></div>
       </div>
     </section>
     <section class="card activity" aria-labelledby="activity-title">
-      <div class="section-top"><div><h2 id="activity-title">Activity</h2><p id="activity-description">Recent events in simulation.</p></div></div>
+      <div class="section-top"><div><h2 id="activity-title">Activity</h2><p>Recent events on live testnet.</p></div></div>
       <ul id="events"></ul>
     </section>
   </main>

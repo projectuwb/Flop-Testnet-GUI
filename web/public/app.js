@@ -5,10 +5,9 @@ const time = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle
 const number = new Intl.NumberFormat();
 const fragment = new URLSearchParams(location.hash.slice(1));
 let token = fragment.get('access') || sessionStorage.getItem('flop-access');
-let mode = sessionStorage.getItem('flop-mode') === 'live' ? 'live' : 'demo';
 let lifetime = false;
 let snapshot, busy = false, wallet;
-let reviewedBackup;
+let reviewedBackup, previousSteps;
 
 if (fragment.has('access') || fragment.has('pair')) history.replaceState(null, '', location.pathname);
 if (token) sessionStorage.setItem('flop-access', token);
@@ -32,12 +31,37 @@ function showError(message) {
   show('notice', true);
 }
 
-function switchMode(nextMode) {
-  mode = nextMode;
-  sessionStorage.setItem('flop-mode', mode);
-  show('accounts', false);
-  show('notice', false);
-  render();
+const stepLabels = { waiting: 'Waiting', working: 'In progress', done: 'Done', failed: 'Failed', skipped: 'Skipped' };
+
+function renderProgress(state) {
+  const summary = state.issue || (state.started ? state.status : 'Start the runner to see what each step does.');
+  text('progress-description', summary);
+  el('copy-diagnostics').disabled = false;
+  const serialized = JSON.stringify(state.steps);
+  if (previousSteps === serialized) return;
+  previousSteps = serialized;
+  el('steps').replaceChildren(...state.steps.map(step => {
+    const item = document.createElement('li');
+    const dot = document.createElement('span');
+    dot.className = 'step-dot ' + step.state;
+    dot.setAttribute('aria-hidden', 'true');
+    const heading = document.createElement('strong');
+    heading.textContent = step.label;
+    const detail = document.createElement('span');
+    detail.className = 'step-detail';
+    detail.textContent = stepLabels[step.state] + (step.detail ? ' · ' + step.detail : '');
+    item.append(dot, heading, detail);
+    return item;
+  }));
+}
+
+function downloadJson(filename, data) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/octet-stream' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function events(items) {
@@ -72,15 +96,9 @@ function events(items) {
 }
 
 function render() {
-  el('demo').setAttribute('aria-pressed', String(mode === 'demo'));
-  el('live').setAttribute('aria-pressed', String(mode === 'live'));
   el('run-stats').setAttribute('aria-pressed', String(!lifetime));
   el('total-stats').setAttribute('aria-pressed', String(lifetime));
-  show('settings', mode === 'demo' || (mode === 'live' && el('infer').checked && !!snapshot?.live.inference && !snapshot.live.inferenceHold && snapshot.live.wallet?.kind === 'laptop'));
-  show('live-info', mode === 'live');
-  text('mode-description', mode === 'demo'
-    ? 'Test the claim and inference loop with simulated FLOP.'
-    : 'Claim test FLOP through the official faucet.');
+  show('settings', !!snapshot && el('infer').checked && snapshot.live.wallet?.kind === 'laptop');
   if (!snapshot) return;
   const power = snapshot.power;
   show('power-controls', power.supported && (snapshot.desktop || power.enabled));
@@ -95,7 +113,8 @@ function render() {
   };
   text('power-status', powerMessages[power.status]);
   el('power-status').classList.toggle('bad', power.status === 'failed');
-  const state = snapshot[mode];
+  const state = snapshot.live;
+  renderProgress(state);
   const stats = lifetime ? state.total : state.stats;
   text('status', state.status);
   el('status').className = 'badge ' + (state.issue ? 'bad' : state.approval ? 'warn' : state.active ? 'good' : '');
@@ -107,20 +126,32 @@ function render() {
   const walletLabel = state.wallet?.kind === 'laptop' ? 'Laptop burner' : 'SubWallet';
   text('wallet-status', configured ? walletLabel + ' · ' + state.wallet.address : 'Choose a wallet to claim test FLOP.');
   const locked = busy || state.active || state.busy;
-  const canInfer = state.wallet?.kind === 'laptop' && state.inference && !state.inferenceHold;
-  if (!canInfer && mode === 'live') el('infer').checked = false;
-  show('miner-details', snapshot.desktop && mode === 'live' && state.wallet?.kind === 'laptop');
+  const laptopWallet = state.wallet?.kind === 'laptop';
+  const canInfer = laptopWallet && !state.inferenceHold;
+  if (!canInfer) el('infer').checked = false;
+  if (state.gatewayPending) el('route').value = 'gateway';
+  show('miner-details', snapshot.desktop && laptopWallet);
+  show('gateway-details', snapshot.desktop && laptopWallet);
   show('inference-option', !!canInfer);
+  show('route-option', !!canInfer && el('infer').checked);
+  show('settings', !!canInfer && el('infer').checked);
   el('infer').disabled = locked;
+  el('route').disabled = locked || state.gatewayPending;
+  el('route').querySelector('option[value="direct"]').disabled = !state.inference;
+  if (!state.inference && el('route').value === 'direct') el('route').value = 'gateway';
   const inferenceNote = state.inferenceHold
     ? 'Spending paused. Review channel ' + state.inferenceHold + ' before proceeding.'
+    : state.gatewayPending
+      ? 'A gateway request needs a receipt. Start with inference enabled to check that same request.'
     : state.wallet?.kind === 'mobile'
       ? 'SubWallet signs faucet claims. Automated inference uses the separate laptop burner.'
-      : state.inference
-        ? 'Model ' + state.inference.model + ' · the SDK verifies the miner before spending. Testnet network fees are separate from escrow.'
-        : 'Live inference needs a reachable independent testnet miner and its exact model. Until one is configured, this runner only handles claims.';
+      : state.gatewayModel
+        ? 'Gateway model: ' + state.gatewayModel + '. Requests use the gateway allowance.'
+        : 'The app checks gateway enrollment after a finalized grant. Gateway allowance use is tracked separately from burner spending.';
   text('inference-block', inferenceNote);
-  for (const input of el('miner-settings').elements) input.disabled = locked;
+  for (const id of ['miner-settings', 'gateway-settings']) {
+    for (const input of el(id).elements) input.disabled = locked;
+  }
   if (state.inference && !el('miner-details').open) {
     for (const id of ['miner', 'endpoint', 'model']) el(id).value = state.inference[id];
   }
@@ -128,9 +159,10 @@ function render() {
   el('use-account').disabled = locked;
   el('burner').disabled = locked;
   show('burner', snapshot.desktop);
-  show('backup-details', snapshot.desktop && mode === 'live');
+  show('backup-details', snapshot.desktop);
   show('backup-form', snapshot.hasBurner);
-  for (const id of ['backup-form', 'restore-form']) {
+  show('export-form', snapshot.hasBurner);
+  for (const id of ['backup-form', 'restore-form', 'export-form']) {
     for (const input of el(id).elements) input.disabled = locked;
   }
   el('restore-wallet').disabled = locked;
@@ -138,19 +170,19 @@ function render() {
   text('phone-status', snapshot.desktop
     ? 'Give your phone private access to this laptop’s dashboard.'
     : 'Paired to the laptop. Keep the laptop awake to run automation.');
-  el('start').disabled = locked || (mode === 'live' && !configured);
+  el('start').disabled = locked || !configured;
   el('stop').disabled = busy || !state.active;
   for (const input of el('settings').elements) input.disabled = locked;
-  text('next', state.due && mode === 'live' ? 'Next check ' + time.format(state.due) : '');
+  text('next', state.due ? 'Next check ' + time.format(state.due) : '');
   text('claims', number.format(stats.claims));
   text('received', number.format(stats.received) + ' FLOP received');
   text('inferences', number.format(stats.inferences));
   text('progress-label', !lifetime && state.options ? 'of ' + state.options.cap + ' planned' : 'Completed');
   text('spent', number.format(stats.spent));
-  text('budget-label', !lifetime && state.options ? 'of ' + state.options.budget + ' FLOP budget' : lifetime ? 'Across all runs' : 'In this run');
+  text('gateway-spent', number.format(stats.gatewaySpent ?? 0));
+  text('budget-label', 'From the burner wallet');
   text('issues', number.format(stats.issues));
   text('issue-label', stats.issues ? 'See activity for details' : 'No issues recorded');
-  text('activity-description', mode === 'demo' ? 'Recent events in simulation.' : 'Recent events on live testnet.');
   events(state.events);
 }
 
@@ -189,8 +221,28 @@ async function subwallet() {
   return wallet;
 }
 
-el('demo').onclick = () => switchMode('demo');
-el('live').onclick = () => switchMode('live');
+el('copy-diagnostics').onclick = async () => {
+  if (!snapshot) return;
+  const { runtime, live } = snapshot;
+  const report = [
+    'FLOP Console · Testnet diagnostics',
+    'Time: ' + new Date().toISOString(),
+    'Runner: ' + live.status,
+    'Laptop: ' + runtime.platform + ' · Node ' + runtime.node,
+    ...(live.issue ? ['Issue: ' + live.issue, ...(live.issueCode ? ['Code: ' + live.issueCode] : [])] : []),
+    ...(!el('notice').hidden ? ['Dashboard message: ' + el('notice').textContent] : []),
+    ...live.steps.map(step => step.label + ' · ' + stepLabels[step.state] + (step.detail ? ' · ' + step.detail : '')),
+  ].join('\n');
+  try {
+    await navigator.clipboard.writeText(report);
+    text('copy-diagnostics', 'Copied');
+    setTimeout(() => text('copy-diagnostics', 'Copy diagnostics'), 1800);
+  } catch {
+    el('diagnostics').value = report;
+    show('diagnostics', true);
+    el('diagnostics').select();
+  }
+};
 el('run-stats').onclick = () => { lifetime = false; render(); };
 el('total-stats').onclick = () => { lifetime = true; render(); };
 el('settings').onsubmit = event => event.preventDefault();
@@ -206,15 +258,24 @@ el('backup-form').onsubmit = event => {
     if (password !== el('backup-confirm').value) throw new Error('The backup passwords do not match.');
     try {
       const result = await api('backup', { password });
-      const url = URL.createObjectURL(new Blob([JSON.stringify(result)], { type: 'application/octet-stream' }));
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'FLOP-Console-wallet.flop-backup';
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadJson('FLOP-Console-wallet.flop-backup', result);
       text('backup-status', 'Encrypted backup downloaded. Keep the password somewhere separate from the file.');
     } finally {
       el('backup-form').reset();
+    }
+  })();
+};
+el('export-form').onsubmit = event => {
+  event.preventDefault();
+  void act(async () => {
+    const password = el('export-password').value;
+    try {
+      if (password !== el('export-confirm').value) throw new Error('The keystore passwords do not match.');
+      const result = await api('export-wallet', { password });
+      downloadJson('FLOP-Console-testnet-keystore.json', result);
+      text('backup-status', 'Encrypted private-key keystore downloaded.');
+    } finally {
+      el('export-form').reset();
     }
   })();
 };
@@ -250,6 +311,17 @@ el('restore-wallet').onclick = act(async () => {
   }
 });
 el('infer').onchange = render;
+el('gateway-settings').onsubmit = event => {
+  event.preventDefault();
+  void act(async () => {
+    try {
+      await api('gateway', { key: el('gateway-key').value.trim(), model: el('gateway-model').value.trim() });
+      el('gateway-details').open = false;
+    } finally {
+      el('gateway-key').value = '';
+    }
+  })();
+};
 el('miner-settings').onsubmit = event => {
   event.preventDefault();
   void act(async () => {
@@ -262,11 +334,12 @@ el('miner-settings').onsubmit = event => {
 
 el('start').onclick = act(async () => {
   if (!el('settings').hidden && !el('settings').reportValidity()) return;
-  await api('start', { mode, options: {
-    cap: el('cap').value, cost: el('cost').value, budget: el('budget').value, infer: !el('inference-option').hidden && el('infer').checked,
+  await api('start', { options: {
+    cap: el('cap').value, cost: el('cost').value, budget: el('budget').value,
+    infer: !el('inference-option').hidden && el('infer').checked, route: el('route').value,
   } });
 });
-el('stop').onclick = act(() => api('stop', { mode }));
+el('stop').onclick = act(() => api('stop', {}));
 el('burner').onclick = act(() => {
   const accepted = confirm('Use a separate testnet wallet generated on this laptop? Claims go to that wallet. Its local private key stays on the laptop so future faucet requests can be signed automatically.');
   if (accepted) return api('burner', {});

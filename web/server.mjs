@@ -147,8 +147,9 @@ export function createDashboard({
     if (path === '/api/state' && req.method === 'GET') {
       return response(res, 200, {
         desktop: admin, hasBurner: admin && automation.hasBurner(),
+        runtime: { node: process.versions.node, platform: process.platform },
         power: { supported: awake.supported, enabled: automation.keepAwake, status: awake.status },
-        demo: automation.view('demo'), live: automation.view('live'),
+        live: automation.view('live'),
       });
     }
     if (req.method !== 'POST') return response(res, 404, { error: 'Unknown dashboard action.' });
@@ -162,6 +163,13 @@ export function createDashboard({
     }
     const body = await readJson(req);
     switch (path) {
+      case '/api/export-wallet':
+        if (!admin) return response(res, 403, { error: 'Export the burner keystore from the laptop.' });
+        return response(res, 200, await automation.exportKeystore(body.password));
+      case '/api/gateway':
+        if (!admin) return response(res, 403, { error: 'Manage the testnet gateway key from the laptop.' });
+        await automation.configureGateway(body);
+        break;
       case '/api/phone': {
         if (!admin) return response(res, 403, { error: 'Pair the phone from the laptop.' });
         const url = await configurePhone();
@@ -195,9 +203,9 @@ export function createDashboard({
         break;
       case '/api/start':
       case '/api/stop':
-        if (body.mode !== 'demo' && body.mode !== 'live') throw new Error('Unknown runner.');
-        if (path.endsWith('/start')) automation.start(body.mode, body.options);
-        else automation.stop(body.mode);
+        if (body.mode !== undefined && body.mode !== 'live') throw new Error('Unknown runner.');
+        if (path.endsWith('/start')) automation.start('live', body.options);
+        else automation.stop('live');
         updateWakeRequest();
         break;
       default:
@@ -247,7 +255,6 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   });
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, () => {
-      automation.stop('demo');
       automation.stop('live');
       server.close();
     });

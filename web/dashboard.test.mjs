@@ -7,16 +7,16 @@ import { setTimeout as pause } from 'node:timers/promises';
 import test from 'node:test';
 import { Automation } from './automation.mjs';
 import { createDashboard } from './server.mjs';
-import { burnerAddress, signClaim } from './testnet.mjs';
+import { burnerAddress, GENESIS, preflight, signClaim } from './testnet.mjs';
+import { createGateway, GATEWAY } from './gateway.mjs';
 
 const TX = '0x' + 'a'.repeat(64);
 const makeKey = () => generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' });
 
-function fixture(t, upstream) {
+function fixture(t, upstream, gateway) {
   const directory = mkdtempSync(join(tmpdir(), 'flop-console-test-'));
-  const runner = new Automation(directory, upstream);
+  const runner = new Automation(directory, upstream, gateway);
   t.after(() => {
-    runner.stop('demo');
     runner.stop('live');
     rmSync(directory, { recursive: true, force: true });
   });
@@ -62,7 +62,6 @@ test('mobile signature gates faucet submission and the same request survives a r
   await until(() => restored.view('live').status === 'Cooling down');
   assert.deepEqual(calls[0], calls[1]);
   assert.equal(restored.view('live').total.received, 10);
-  assert.equal(restored.view('demo').total.received, 0);
 });
 
 test('stop lets an in-flight request finish without queuing a second claim', async t => {
@@ -102,20 +101,9 @@ test('uncertain wallet-funded inference records the channel and blocks repeat sp
   assert.throws(() => runner.start('live', { infer: true }), /needs reconciliation/);
 });
 
-test('completed simulation respects escrow and persists lifetime stats', async t => {
-  const { directory, runner } = fixture(t);
-  runner.start('demo', { budget: 2, cost: 2, cap: 4 });
-  await until(() => runner.view('demo').stats.claims);
-  // Drive the same scheduler steps without waiting for the UI animation delay.
-  await runner.step('demo');
-  await runner.step('demo');
-  assert.equal(runner.view('demo').status, 'Completed');
-  assert.equal(runner.view('demo').stats.inferences, 1);
-  assert.equal(new Automation(directory).view('demo').total.spent, 2);
-});
-
 test('a phone link pairs once, controls the runner, and cannot access laptop settings', async t => {
-  const { runner } = fixture(t);
+  const { runner } = fixture(t, { preflight: async () => ({ grant: 10 }) });
+  runner.wallet(burnerAddress(makeKey()));
   const port = 18796;
   const mobileOrigin = 'https://laptop.example.ts.net:8443';
   const { server, desktopUrl } = createDashboard({ automation: runner, port, mobileOrigin });
@@ -138,10 +126,12 @@ test('a phone link pairs once, controls the runner, and cannot access laptop set
   assert.equal((await request('pair', { origin: mobileOrigin, body: { code } })).status, 403);
   assert.equal((await request('burner', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
   assert.equal((await request('backup', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
+  assert.equal((await request('export-wallet', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
+  assert.equal((await request('gateway', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
   assert.equal((await request('restore-preview', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
   assert.equal((await request('start', { auth: phoneToken, origin: 'https://other.example', body: { mode: 'demo' } })).status, 403);
-  assert.equal((await request('start', { auth: phoneToken, origin: mobileOrigin, body: { mode: 'demo' } })).status, 200);
-  assert.equal((await request('stop', { auth: phoneToken, origin: mobileOrigin, body: { mode: 'demo' } })).status, 200);
+  assert.equal((await request('start', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 200);
+  assert.equal((await request('stop', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 200);
   await request('forget-phones', { auth: token, body: {} });
   assert.equal((await request('state', { auth: phoneToken, origin: mobileOrigin })).status, 401);
 });
@@ -195,4 +185,107 @@ test('Windows awake mode requests system activity and releases it when the runne
   power.setWanted(false);
   assert.ok(terminated);
   assert.equal(power.status, 'idle');
+});
+
+test('the burner private-key export imports into an Ed25519 keyring with the same address', async t => {
+  const { runner } = fixture(t);
+  runner.createBurner();
+  const password = 'the test keystore password';
+  const exported = await runner.exportKeystore(password);
+  const { Keyring } = await import('@polkadot/keyring');
+  const imported = new Keyring({ type: 'ed25519', ss58Format: 42 }).addFromJson(exported);
+  assert.throws(() => imported.decodePkcs8('another password'));
+  imported.decodePkcs8(password);
+  assert.equal(imported.address, runner.address);
+  assert.ok(imported.sign(new Uint8Array([1, 2, 3])).length > 0);
+});
+
+test('RPC and faucet diagnostics identify which host failed and keep transport codes', async () => {
+  const steps = {};
+  const fetcher = async url => {
+    if (url.startsWith('https://testnet.flop.network')) return Response.json({ result: GENESIS });
+    throw new TypeError('fetch failed', { cause: { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' } });
+  };
+  await assert.rejects(preflight(false, (id, state) => { steps[id] = state; }, fetcher), {
+    code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', message: /faucet\.flop\.network.*certificate/,
+  });
+  assert.deepEqual(steps, { rpc: 'done', faucet: 'failed' });
+});
+
+test('an online gateway without advertised enrollment never requests a challenge', async () => {
+  const calls = [];
+  const gateway = createGateway(async url => {
+    calls.push(url);
+    if (url.endsWith('/health')) return Response.json({ network: { network: 'testnet', observed_genesis_hash: GENESIS } });
+    return Response.json({ models: GATEWAY + '/v1/models' });
+  });
+  await assert.rejects(gateway.enroll('address', makeKey(), () => true), { code: 'GATEWAY_ENROLLMENT_UNAVAILABLE' });
+  assert.deepEqual(calls, [GATEWAY + '/health', GATEWAY + '/v1']);
+});
+
+test('gateway enrollment validates the full challenge before submitting a signature', async () => {
+  const key = makeKey();
+  const address = burnerAddress(key);
+  const time = Date.now();
+  const message = [
+    'gateway.testnet.flop.network wants you to enroll a FLOP testnet gateway key with your account:',
+    address, '', 'Action: flop-testnet-enroll/v1', 'Genesis: ' + GENESIS, 'Nonce: ' + 'a'.repeat(64),
+    'Issued At: ' + new Date(time - 1000).toISOString(),
+    'Expiration Time: ' + new Date(time + 60_000).toISOString(),
+  ].join('\n');
+  const returns = { key: 'flop_local_fixture_key_abc', model: 'qwen/qwen3-8b' };
+  let requests = 0;
+  let challengeMessage = message.replace(address, burnerAddress(makeKey()));
+  const gateway = createGateway(async (url, init) => {
+    if (url.endsWith('/health')) return Response.json({ network: { network: 'testnet', observed_genesis_hash: GENESIS } });
+    if (url.endsWith('/v1')) return Response.json({ wallet_enrollment: GATEWAY + '/v1/enroll/wallet/challenge' });
+    if (url.includes('/challenge?')) return Response.json({ message: challengeMessage });
+    requests++;
+    assert.deepEqual(JSON.parse(init.body), { address, message, signature: signClaim(key, message) });
+    return Response.json(returns);
+  });
+  await assert.rejects(gateway.enroll(address, key, () => true), { code: 'GATEWAY_BAD_CHALLENGE' });
+  assert.equal(requests, 0);
+  challengeMessage = message;
+  assert.deepEqual(await gateway.enroll(address, key, () => true), returns);
+});
+
+test('gateway keeps the original request across restart and accounts for settlement separately', async t => {
+  let submissions = 0;
+  const credential = { key: 'flop_fixture_test_gateway_key', model: 'qwen/qwen3-8b' };
+  const upstream = {
+    preflight: async () => ({ grant: 10 }),
+    submitClaim: async () => ({ stage: 'finalized', tx: TX, grant: 10 }),
+  };
+  let terminal = false;
+  const ids = [];
+  const gateway = {
+    discover: async () => ({}),
+    inspect: async () => {},
+    enroll: async () => credential,
+    submit: async (_, request) => { submissions++; ids.push(request.id); },
+    receipt: async (_, request) => {
+      ids.push(request.id);
+      return terminal ? { stage: 'settled', completed: true, spent: 0.25 } : { stage: 'pending' };
+    },
+  };
+  const { runner, directory } = fixture(t, upstream, gateway);
+  runner.createBurner();
+  runner.start('live', { infer: true, cap: 1 });
+  await until(() => runner.view('live').status === 'Checking gateway receipt' && runner.view('live').due);
+  assert.equal(runner.view('live').total.inferences, 0);
+  assert.doesNotMatch(JSON.stringify(runner.view('live')), /flop_fixture_test_gateway_key/);
+  runner.stop('live');
+  terminal = true;
+  const reopened = new Automation(directory, upstream, gateway);
+  t.after(() => reopened.stop('live'));
+  reopened.start('live', { infer: true, cap: 1 });
+  await until(() => reopened.view('live').total.inferences);
+  assert.equal(submissions, 1);
+  assert.equal(new Set(ids).size, 1);
+  assert.equal(reopened.view('live').total.gatewaySpent, 0.25);
+  assert.equal(reopened.view('live').total.spent, 0);
+  assert.equal(reopened.claim.grantRemaining, 10);
+  await reopened.step('live');
+  assert.equal(reopened.view('live').status, 'Completed');
 });

@@ -19,19 +19,19 @@ Extract this whole folder and double-click Open FLOP Console.cmd.
 Leave its window running. You can minimize it and close the browser tab.
 The bundle includes Node.js. Your system Node installation is untouched.
 
-Try Simulation first. Turn on Keep Windows awake while automation runs
+Turn on Keep Windows awake while automation runs
 to prevent idle system sleep while a run is active. The screen can turn off.
 Keep the laptop plugged in with the lid open.
 
 For live testnet claims choose Use laptop burner once. The burner and
 history stay in %USERPROFILE%\\.flop-dashboard when you update these files.
 Use Wallet backup and restore to save an encrypted backup of the burner
-and live recovery records. Keep the backup password separately.
+and live recovery records or export an encrypted wallet keystore.
 
 For phone control install Tailscale on both devices, join the same
 private network, click Create pairing QR and scan it on the phone.
 
-See README.md for the independent miner requirements for inference.
+See README.md for the gateway and direct miner inference options.
 """
 
 

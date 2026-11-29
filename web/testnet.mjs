@@ -65,41 +65,92 @@ export function challenge(address, nonce) {
   return `flop-faucet-agent/v1|${GENESIS}|${address}|${nonce}`;
 }
 
-async function json(url, body, timeout = 15_000) {
-  const response = await fetch(url, {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    redirect: 'error',
-    signal: AbortSignal.timeout(timeout),
-  });
+export class TestnetError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export async function requestJson(service, url, { body, headers, timeout = 15_000, fetcher = fetch } = {}) {
+  let response;
+  try {
+    response = await fetcher(url, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeout),
+    });
+  } catch (error) {
+    const candidate = error.name === 'TimeoutError' ? 'TIMEOUT' : error.cause?.code ?? error.code;
+    const code = typeof candidate === 'string' && /^[A-Z][A-Z0-9_]{1,79}$/.test(candidate) ? candidate : 'NETWORK_ERROR';
+    const guidance = /CERT|TLS|SSL|VERIFY|ISSUER/.test(code)
+      ? 'Check the laptop clock and Windows certificate trust or proxy settings.'
+      : /ENOTFOUND|EAI_AGAIN/.test(code) ? 'Check DNS and whether your network can resolve this host.'
+      : 'Check whether the laptop network or proxy can reach this service.';
+    throw new TestnetError(code, `${service} at ${new URL(url).hostname} could not be reached (${code}). ${guidance}`);
+  }
   const data = await response.json().catch(() => ({}));
   return { response, data };
 }
 
-export async function preflight(reconciling = false) {
-  let chain, limits, rpc;
-  try {
-    [chain, limits, rpc] = await Promise.all([
-      json(FAUCET + '/chain'),
-      json(FAUCET + '/limits'),
-      json(RPC, { id: 1, jsonrpc: '2.0', method: 'chain_getBlockHash', params: [0] }),
-    ]);
-  } catch {
-    throw new Error('Could not reach the official testnet RPC or faucet. Check the laptop’s internet connection.');
+const read = async (service, url, options) => {
+  let result;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      result = await requestJson(service, url, options);
+      if (result.response.status < 500) break;
+    } catch (error) {
+      if (attempt || /CERT|TLS|SSL|VERIFY|ISSUER|ENOTFOUND/.test(error.code)) throw error;
+    }
   }
-  if (!chain.response.ok || !rpc.response.ok || chain.data.network !== 'testnet' ||
-      chain.data.genesisHash !== GENESIS || rpc.data.result !== GENESIS) {
-    throw new Error('The faucet and RPC could not be verified against the testnet genesis.');
+  if (!result.response.ok) {
+    throw new TestnetError('HTTP_' + result.response.status,
+      `${service} at ${new URL(url).hostname} returned HTTP ${result.response.status}.`);
   }
-  if (!limits.response.ok || limits.data.network !== 'testnet' || limits.data.stale ||
-      limits.data.faucet?.agent?.claimPath !== CLAIM_PATH) {
-    throw new Error('The current testnet faucet limits could not be verified.');
-  }
-  if (limits.data.faucet.status !== 'open' && !reconciling) {
+  return result.data;
+};
+
+export async function preflight(reconciling = false, report = () => {}, fetcher = fetch) {
+  const checks = [
+    ['rpc', 'Checking the official testnet RPC', async () => {
+      const data = await read('Testnet RPC', RPC, {
+        body: { id: 1, jsonrpc: '2.0', method: 'chain_getBlockHash', params: [0] }, fetcher,
+      });
+      if (data.result !== GENESIS) throw new TestnetError('RPC_GENESIS_MISMATCH', 'Testnet RPC did not return the expected testnet genesis. The app will not sign.');
+      return 'Testnet genesis verified';
+    }],
+    ['faucet', 'Checking faucet identity and grant limits', async () => {
+      const chain = await read('Faucet chain identity', FAUCET + '/chain', { fetcher });
+      if (chain.network !== 'testnet' || chain.genesisHash !== GENESIS) {
+        throw new TestnetError('FAUCET_GENESIS_MISMATCH', 'Faucet belongs to a different chain. The app will not sign.');
+      }
+      const limits = await read('Faucet limits', FAUCET + '/limits', { fetcher });
+      if (limits.network !== 'testnet' || limits.stale || limits.faucet?.agent?.claimPath !== CLAIM_PATH) {
+        throw new TestnetError('FAUCET_LIMITS_UNVERIFIED', 'Faucet identity matched, but its current grant limits could not be verified.');
+      }
+      return limits.faucet;
+    }],
+  ];
+  const outcomes = await Promise.allSettled(checks.map(async ([id, detail, check]) => {
+    report(id, 'working', detail);
+    try {
+      const result = await check();
+      report(id, 'done', id === 'faucet' ? 'Faucet identity and grant limits verified' : result);
+      return result;
+    } catch (error) {
+      report(id, 'failed', error.message, error.code);
+      throw error;
+    }
+  }));
+  const failure = outcomes.find(result => result.status === 'rejected');
+  if (failure) throw failure.reason;
+  const faucet = outcomes[1].value;
+  if (faucet.status !== 'open' && !reconciling) {
     return { wait: 300_000 };
   }
-  return { grant: limits.data.faucet.agent.grantFlop };
+  return { grant: faucet.agent.grantFlop };
 }
 
 function retryDelay(response, data) {
@@ -112,9 +163,9 @@ function retryDelay(response, data) {
 export async function submitClaim({ address, nonce, signature }) {
   let result;
   try {
-    result = await json(FAUCET + CLAIM_PATH, { address, nonce, signature }, 45_000);
-  } catch {
-    return { stage: 'pending', message: 'The faucet response was interrupted. Check again using the same signed request.' };
+    result = await requestJson('Faucet claim', FAUCET + CLAIM_PATH, { body: { address, nonce, signature }, timeout: 45_000 });
+  } catch (error) {
+    return { stage: 'pending', code: error.code, message: `${error.message} The same signed request will be checked again.` };
   }
   const { response, data } = result;
   const tx = typeof data.txHash === 'string' && /^0x[0-9a-f]{64}$/i.test(data.txHash) ? data.txHash : null;
@@ -130,8 +181,9 @@ export async function submitClaim({ address, nonce, signature }) {
   const label = [reason, action].filter(Boolean).join(' · ');
   const delay = retryDelay(response, data);
   const message = `Faucet declined the claim (HTTP ${response.status}${label ? ', ' + label : ''}).`;
+  const code = reason || 'FAUCET_HTTP_' + response.status;
   if (response.status === 429 && delay && !/spend|settle|inference/i.test(label)) {
-    return { stage: 'cooldown', delay, message };
+    return { stage: 'cooldown', delay, message, code };
   }
-  return { stage: 'refused', message };
+  return { stage: 'refused', message, code };
 }
