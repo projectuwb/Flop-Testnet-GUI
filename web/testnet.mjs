@@ -5,6 +5,8 @@ export const RPC = 'https://testnet.flop.network/';
 export const FAUCET = 'https://faucet.flop.network';
 export const CLAIM_PATH = '/v1/testnet/agent-claims';
 export const COOLDOWN = 86_400_000;
+const STATUS_FALLBACK = 300_000;
+const MIN_CAP_RECHECK = 60_000;
 const ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
 function checksum(body) {
@@ -73,17 +75,22 @@ export class TestnetError extends Error {
 }
 
 export async function requestJson(service, url, { body, headers, timeout = 15_000, fetcher = fetch } = {}) {
-  let response;
+  const signal = AbortSignal.timeout(timeout);
   try {
-    response = await fetcher(url, {
+    const response = await fetcher(url, {
       method: body === undefined ? 'GET' : 'POST',
       headers: { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
       body: body === undefined ? undefined : JSON.stringify(body),
       redirect: 'error',
-      signal: AbortSignal.timeout(timeout),
+      signal,
     });
+    const data = await response.json().catch(error => {
+      if (error instanceof SyntaxError && !signal.aborted) return {};
+      throw error;
+    });
+    return { response, data: data ?? {} };
   } catch (error) {
-    const candidate = error.name === 'TimeoutError' ? 'TIMEOUT' : error.cause?.code ?? error.code;
+    const candidate = signal.aborted || error.name === 'TimeoutError' ? 'TIMEOUT' : error.cause?.code ?? error.code;
     const code = typeof candidate === 'string' && /^[A-Z][A-Z0-9_]{1,79}$/.test(candidate) ? candidate : 'NETWORK_ERROR';
     const guidance = /CERT|TLS|SSL|VERIFY|ISSUER/.test(code)
       ? 'Check the laptop clock and Windows certificate trust or proxy settings.'
@@ -91,8 +98,10 @@ export async function requestJson(service, url, { body, headers, timeout = 15_00
       : 'Check whether the laptop network or proxy can reach this service.';
     throw new TestnetError(code, `${service} at ${new URL(url).hostname} could not be reached (${code}). ${guidance}`);
   }
-  const data = await response.json().catch(() => ({}));
-  return { response, data };
+}
+
+export function temporaryTestnetError(code) {
+  return /^(TIMEOUT|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|ENETUNREACH|EHOSTUNREACH|UND_ERR_(CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|SOCKET)|HTTP_(408|425|429|5\d\d)|FAUCET_HTTP_(408|425|429|5\d\d))$/.test(code ?? '');
 }
 
 const read = async (service, url, options) => {
@@ -100,44 +109,49 @@ const read = async (service, url, options) => {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       result = await requestJson(service, url, options);
-      if (result.response.status < 500) break;
+      if (result.response.status < 500 || retryDelay(result.response, result.data)) break;
     } catch (error) {
-      if (attempt || /CERT|TLS|SSL|VERIFY|ISSUER|ENOTFOUND/.test(error.code)) throw error;
+      if (attempt || !temporaryTestnetError(error.code)) throw error;
     }
   }
   if (!result.response.ok) {
-    throw new TestnetError('HTTP_' + result.response.status,
-      `${service} at ${new URL(url).hostname} returned HTTP ${result.response.status}.`);
+    throw Object.assign(new TestnetError('HTTP_' + result.response.status,
+      `${service} at ${new URL(url).hostname} returned HTTP ${result.response.status}.`),
+    { delay: retryDelay(result.response, result.data) });
   }
-  return result.data;
+  return result;
 };
 
 export async function preflight(reconciling = false, report = () => {}, fetcher = fetch) {
   const checks = [
     ['rpc', 'Checking the official testnet RPC', async () => {
-      const data = await read('Testnet RPC', RPC, {
+      const { data } = await read('Testnet RPC', RPC, {
         body: { id: 1, jsonrpc: '2.0', method: 'chain_getBlockHash', params: [0] }, fetcher,
       });
       if (data.result !== GENESIS) throw new TestnetError('RPC_GENESIS_MISMATCH', 'Testnet RPC did not return the expected testnet genesis. The app will not sign.');
       return 'Testnet genesis verified';
     }],
-    ['faucet', 'Checking faucet identity and grant limits', async () => {
-      const chain = await read('Faucet chain identity', FAUCET + '/chain', { fetcher });
+    ['faucet', reconciling ? 'Checking faucet identity for the saved claim' : 'Checking faucet identity and grant limits', async () => {
+      const { data: chain } = await read('Faucet chain identity', FAUCET + '/chain', { fetcher });
       if (chain.network !== 'testnet' || chain.genesisHash !== GENESIS) {
         throw new TestnetError('FAUCET_GENESIS_MISMATCH', 'Faucet belongs to a different chain. The app will not sign.');
       }
-      const limits = await read('Faucet limits', FAUCET + '/limits', { fetcher });
-      if (limits.network !== 'testnet' || limits.stale || limits.faucet?.agent?.claimPath !== CLAIM_PATH) {
+      // These limits govern new claims. An existing signed request is replayed
+      // with the original nonce to observe its outcome even if the quota is full.
+      if (reconciling) return null;
+      const { response, data: limits } = await read('Faucet limits', FAUCET + '/limits', { fetcher });
+      if (limits.network !== 'testnet' || limits.faucet?.agent?.claimPath !== CLAIM_PATH) {
         throw new TestnetError('FAUCET_LIMITS_UNVERIFIED', 'Faucet identity matched, but its current grant limits could not be verified.');
       }
-      return limits.faucet;
+      return { ...limits.faucet, stale: limits.stale, delay: retryDelay(response, limits) };
     }],
   ];
   const outcomes = await Promise.allSettled(checks.map(async ([id, detail, check]) => {
     report(id, 'working', detail);
     try {
       const result = await check();
-      report(id, 'done', id === 'faucet' ? 'Faucet identity and grant limits verified' : result);
+      const detail = reconciling ? 'Faucet identity verified for the original claim' : 'Faucet identity and grant limits verified';
+      report(id, 'done', id === 'faucet' ? detail : result);
       return result;
     } catch (error) {
       report(id, 'failed', error.message, error.code);
@@ -146,44 +160,71 @@ export async function preflight(reconciling = false, report = () => {}, fetcher 
   }));
   const failure = outcomes.find(result => result.status === 'rejected');
   if (failure) throw failure.reason;
+  if (reconciling) return {};
   const faucet = outcomes[1].value;
-  if (faucet.status !== 'open' && !reconciling) {
-    return { wait: 300_000 };
+  if (faucet.stale) return {
+    wait: Math.max(STATUS_FALLBACK, faucet.delay),
+    reason: 'stale_limits', message: 'FLOP returned an out-of-date faucet status. Waiting for a fresh reading.',
+  };
+  if (faucet.status !== 'open') {
+    const messages = {
+      daily_cap_reached: 'The faucet has reached its shared rolling 24-hour quota.',
+      low_balance: 'The faucet is waiting for a refill.',
+      warming: 'The faucet is warming up and has not finished loading its limits.',
+    };
+    const next = faucet.status === 'daily_cap_reached' ? Date.parse(faucet.dailyCap?.nextFreeAt) : NaN;
+    return {
+      wait: Math.max(Number.isFinite(next) ? Math.max(next - Date.now(), MIN_CAP_RECHECK) : (faucet.delay || STATUS_FALLBACK), faucet.delay),
+      reason: typeof faucet.status === 'string' && /^[a-z0-9_-]{1,48}$/.test(faucet.status) ? faucet.status : 'unknown',
+      message: messages[faucet.status] ?? 'FLOP is currently reporting the faucet closed to new claims.',
+    };
   }
+  if (faucet.agent.grantFlop !== 10) throw new TestnetError('FAUCET_GRANT_UNVERIFIED', 'The faucet reported an unexpected testnet grant amount.');
   return { grant: faucet.agent.grantFlop };
 }
 
 function retryDelay(response, data) {
   const value = response.headers.get('retry-after');
   const headerSeconds = value && (/^\d+$/.test(value) ? Number(value) : (Date.parse(value) - Date.now()) / 1000);
-  const seconds = Number(data.retryAfterSeconds ?? headerSeconds);
-  return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) * 1000 : 0;
+  const delays = [Number(data.retryAfterSeconds), headerSeconds].filter(value => Number.isFinite(value) && value > 0);
+  return delays.length ? Math.ceil(Math.max(...delays)) * 1000 : 0;
 }
 
-export async function submitClaim({ address, nonce, signature }) {
+export async function submitClaim({ address, nonce, signature }, fetcher = fetch) {
   let result;
   try {
-    result = await requestJson('Faucet claim', FAUCET + CLAIM_PATH, { body: { address, nonce, signature }, timeout: 45_000 });
+    result = await requestJson('Faucet claim', FAUCET + CLAIM_PATH, { body: { address, nonce, signature }, timeout: 45_000, fetcher });
   } catch (error) {
     return { stage: 'pending', code: error.code, message: `${error.message} The same signed request will be checked again.` };
   }
   const { response, data } = result;
   const tx = typeof data.txHash === 'string' && /^0x[0-9a-f]{64}$/i.test(data.txHash) ? data.txHash : null;
   const status = String(data.status ?? '').toLowerCase();
+  const reason = typeof data.reason === 'string' && /^[a-z0-9_-]{1,64}$/i.test(data.reason) ? data.reason : '';
+  const delay = retryDelay(response, data);
   if (response.ok && data.success === true && tx && status === 'finalized' && data.amount === 10) {
     return { stage: 'finalized', tx, grant: data.amount };
   }
-  if (response.ok || response.status >= 500 || [408, 409, 425].includes(response.status) || tx) {
-    return { stage: 'pending', tx, message: 'The grant has not been confirmed as finalized. The app will keep the same nonce.' };
+  if (response.status >= 400 && response.status < 500 && !tx && ['nonce_reused', 'transfer_failed'].includes(reason)) {
+    return { stage: 'refused', code: reason, message: `Faucet declined this claim (HTTP ${response.status}, ${reason}).` };
   }
-  const reason = typeof data.reason === 'string' && /^[a-z0-9_-]{1,64}$/i.test(data.reason) ? data.reason : '';
+  if (response.ok || response.status >= 500 || [408, 409, 425].includes(response.status) || tx) {
+    const detail = response.ok && status === 'included' && tx
+      ? 'Faucet reported the transfer included. Finality is still pending.'
+      : response.ok ? `Faucet returned HTTP ${response.status} without a complete finalized grant receipt.`
+        : `Faucet returned HTTP ${response.status}${reason ? ' (' + reason + ')' : ''}. The claim outcome is still unknown.`;
+    return {
+      stage: 'pending', tx, delay,
+      code: response.ok ? 'FAUCET_UNCONFIRMED' : 'FAUCET_HTTP_' + response.status,
+      message: detail + ' The app will check the original signed claim.',
+    };
+  }
   const action = typeof data.action === 'string' && /^[a-z0-9_-]{1,64}$/i.test(data.action) ? data.action : '';
   const label = [reason, action].filter(Boolean).join(' · ');
-  const delay = retryDelay(response, data);
   const message = `Faucet declined the claim (HTTP ${response.status}${label ? ', ' + label : ''}).`;
   const code = reason || 'FAUCET_HTTP_' + response.status;
-  if (response.status === 429 && delay && !/spend|settle|inference/i.test(label)) {
-    return { stage: 'cooldown', delay, message, code };
+  if (response.status === 429 && (delay || reason === 'daily_cap') && !/spend|settle|inference/i.test(label)) {
+    return { stage: 'cooldown', delay: delay || STATUS_FALLBACK, message, code };
   }
   return { stage: 'refused', message, code };
 }

@@ -35,6 +35,8 @@ If the dashboard shows **Disconnected** on the laptop, open **Open FLOP Console.
 
 The faucet controls claim eligibility and rollover. The app uses FLOP’s [signed testnet claim flow](https://flop.network/llms.txt), [testnet gateway API](https://gateway.testnet.flop.network/openapi.json), and [SDK’s named-miner inference flow](https://docs.flop.network/docs/sdk-references). Developers can run browser-runner tests with `npm --prefix web test`.
 
+A pending claim reuses the original signed request to check finality. Grant quota checks apply to new claims. The runner follows the faucet’s retry delay or next capacity estimate when available and backs off after temporary network failures. **Run progress** includes read-only faucet and inference checks. **Copy diagnostics** includes recent activity and timestamps for claim checks and Windows awake requests.
+
 > [!WARNING]
 > **This is an early testnet.** Test FLOP has **no monetary value**. Expect outages, upgrades and resets.
 > Use a **dedicated test wallet**, never share seeds or keystore files, and only trust official domains.

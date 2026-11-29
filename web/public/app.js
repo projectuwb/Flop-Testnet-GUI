@@ -9,6 +9,7 @@ let lifetime = false;
 let snapshot, busy = false, wallet;
 let reviewedBackup, previousSteps;
 let connected = false, lastContact, connectionIssue;
+let manualCheckBusy = false, lastManualCheck;
 const onLaptop = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
 
 if (fragment.has('access') || fragment.has('pair')) history.replaceState(null, '', location.pathname);
@@ -132,6 +133,7 @@ function events(items) {
 }
 
 function render() {
+  for (const id of ['check-faucet', 'check-inference']) el(id).disabled = !connected || manualCheckBusy;
   el('run-stats').setAttribute('aria-pressed', String(!lifetime));
   el('total-stats').setAttribute('aria-pressed', String(lifetime));
   show('settings', !!snapshot && el('infer').checked && snapshot.live.wallet?.kind === 'laptop');
@@ -281,9 +283,20 @@ el('copy-diagnostics').onclick = async () => {
     ...(runtime ? ['Laptop: ' + runtime.platform + ' · Node ' + runtime.node] : []),
     'Dashboard connection: ' + (connectionIssue || 'connected'),
     ...(lastContact ? ['Last dashboard reply: ' + new Date(lastContact).toISOString()] : []),
+    ...(snapshot?.power?.supported ? ['Windows awake request: ' + snapshot.power.status + (snapshot.power.enabled ? ' (enabled)' : ' (disabled)') +
+      (snapshot.power.changedAt ? ' · changed ' + new Date(snapshot.power.changedAt).toISOString() : '')] : []),
+    ...(live?.lastFaucetCheck ? ['Last runner faucet check: ' + new Date(live.lastFaucetCheck).toISOString()] : []),
+    ...(live?.lastClaimCheck ? ['Last signed claim request: ' + new Date(live.lastClaimCheck).toISOString()] : []),
+    ...(live?.pending ? ['Claim recovery: original signed request saved' + (live.tx ? ' · public transaction ' + live.tx : '')] : []),
+    ...(live?.due ? ['Next scheduled check: ' + new Date(live.due).toISOString()] : []),
+    ...(lastManualCheck ? ['Manual check: ' + lastManualCheck] : []),
     ...(live?.issue ? ['Issue: ' + live.issue, ...(live.issueCode ? ['Code: ' + live.issueCode] : [])] : []),
     ...(!el('notice').hidden ? ['Dashboard message: ' + el('notice').textContent] : []),
     ...(live?.steps ?? []).map(step => step.label + ' · ' + stepLabels[step.state] + (step.detail ? ' · ' + step.detail : '')),
+    ...(live?.events?.length ? [
+      '', 'Recent activity (UTC)',
+      ...live.events.slice(0, 10).map(event => new Date(event.time).toISOString() + ' · ' + event.level + ' · ' + event.message),
+    ] : []),
   ].join('\n');
   try {
     await navigator.clipboard.writeText(report);
@@ -295,6 +308,25 @@ el('copy-diagnostics').onclick = async () => {
     el('diagnostics').select();
   }
 };
+async function manualCheck(path, body) {
+  if (!connected || manualCheckBusy) return;
+  manualCheckBusy = true;
+  text('manual-check-result', 'Checking public service status…');
+  show('manual-check-result', true);
+  render();
+  try {
+    const { message, next } = await api(path, body);
+    lastManualCheck = message + (next ? ' Suggested next check ' + time.format(next) + '.' : '');
+  } catch (error) {
+    lastManualCheck = error.message;
+  } finally {
+    text('manual-check-result', lastManualCheck);
+    manualCheckBusy = false;
+    render();
+  }
+}
+el('check-faucet').onclick = () => void manualCheck('check-faucet', {});
+el('check-inference').onclick = () => void manualCheck('check-inference', { route: snapshot?.live.options?.route ?? el('route').value });
 el('run-stats').onclick = () => { lifetime = false; render(); };
 el('total-stats').onclick = () => { lifetime = true; render(); };
 el('settings').onsubmit = event => event.preventDefault();

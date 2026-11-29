@@ -73,9 +73,32 @@ export function createDashboard({
   const local = `http://127.0.0.1:${port}`;
   const sessions = new Map();
   let pair, configuring = false;
+  let previousPower = awake.status, lastPowerCheck = Date.now(), powerChangedAt;
 
   function updateWakeRequest() {
-    awake.setWanted(automation.keepAwake && Object.values(automation.runs).some(run => run.active || run.busy));
+    const wanted = automation.keepAwake && Object.values(automation.runs).some(run => run.active || run.busy);
+    const now = Date.now();
+    const gap = now - lastPowerCheck;
+    lastPowerCheck = now;
+    awake.setWanted(wanted);
+    const messages = {
+      starting: 'Requesting Windows idle-sleep prevention for this run.',
+      active: 'Windows accepted the idle-sleep prevention request.',
+      idle: 'Windows awake request released.',
+      failed: 'Windows awake helper failed. Idle sleep may interrupt the runner.',
+    };
+    try {
+      if (gap >= 30_000 && wanted && previousPower === 'active') {
+        automation.record('live', 'info', `Launcher heartbeat paused for about ${Math.round(gap / 1000)} seconds. Sleep, a system pause, or a clock adjustment can cause this.`);
+      }
+      if (previousPower !== awake.status) {
+        previousPower = awake.status;
+        powerChangedAt = now;
+        if (messages[awake.status]) automation.record('live', awake.status === 'failed' ? 'error' : 'info', messages[awake.status]);
+      }
+    } catch {
+      // A diagnostic write must not stop or release the wake request.
+    }
   }
 
   function preparePairing() {
@@ -150,7 +173,7 @@ export function createDashboard({
         desktop: admin, hasBurner: admin && automation.hasBurner(),
         runtime: { node: process.versions.node, platform: process.platform },
         walletBalance: walletBalance.view(automation.address, automation.balanceRevision),
-        power: { supported: awake.supported, enabled: automation.keepAwake, status: awake.status },
+        power: { supported: awake.supported, enabled: automation.keepAwake, status: awake.status, changedAt: powerChangedAt },
         live: automation.view('live'),
       });
     }
@@ -165,6 +188,10 @@ export function createDashboard({
     }
     const body = await readJson(req);
     switch (path) {
+      case '/api/check-faucet':
+        return response(res, 200, await automation.checkFaucet());
+      case '/api/check-inference':
+        return response(res, 200, await automation.checkInference(body.route));
       case '/api/export-wallet':
         if (!admin) return response(res, 403, { error: 'Export the burner keystore from the laptop.' });
         return response(res, 200, await automation.exportKeystore(body.password));

@@ -7,7 +7,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import test from 'node:test';
 import { Automation } from './automation.mjs';
 import { createDashboard } from './server.mjs';
-import { burnerAddress, GENESIS, preflight, signClaim } from './testnet.mjs';
+import { burnerAddress, CLAIM_PATH, GENESIS, preflight, signClaim, submitClaim, TestnetError } from './testnet.mjs';
 import { createGateway, GATEWAY } from './gateway.mjs';
 
 const TX = '0x' + 'a'.repeat(64);
@@ -210,6 +210,83 @@ test('RPC and faucet diagnostics identify which host failed and keep transport c
     code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', message: /faucet\.flop\.network.*certificate/,
   });
   assert.deepEqual(steps, { rpc: 'done', faucet: 'failed' });
+});
+
+test('pending claim preflight verifies chain identity without a limits request', async () => {
+  const urls = [];
+  await preflight(true, () => {}, async url => {
+    urls.push(url);
+    if (url.endsWith('/chain')) return Response.json({ network: 'testnet', genesisHash: GENESIS });
+    if (url.includes('testnet.flop.network')) return Response.json({ result: GENESIS });
+    assert.fail('Claim reconciliation must work while the limits endpoint is down');
+  });
+  assert.equal(urls.length, 2);
+});
+
+test('a full faucet schedules the announced capacity time and honours a longer retry header', async () => {
+  const now = Date.now();
+  const availability = await preflight(false, () => {}, async url => {
+    if (url.endsWith('/chain')) return Response.json({ network: 'testnet', genesisHash: GENESIS });
+    if (url.includes('testnet.flop.network')) return Response.json({ result: GENESIS });
+    return Response.json({
+      network: 'testnet',
+      faucet: { status: 'daily_cap_reached', agent: { claimPath: CLAIM_PATH }, dailyCap: { nextFreeAt: new Date(now + 300_000).toISOString() } },
+    }, { headers: { 'Retry-After': '360' } });
+  });
+  assert.equal(availability.wait, 360_000);
+  assert.equal(availability.reason, 'daily_cap_reached');
+});
+
+test('the signed claim response exposes an included transfer and backs off an upstream error', async () => {
+  const request = { address: 'fixture-address', nonce: '45', signature: 'fixture-signature' };
+  const included = await submitClaim(request, async (_, options) => {
+    assert.deepEqual(JSON.parse(options.body), request);
+    return Response.json({ success: true, amount: 10, txHash: TX, status: 'included' });
+  });
+  assert.equal(included.stage, 'pending');
+  assert.equal(included.tx, TX);
+  assert.match(included.message, /included/);
+  const down = await submitClaim(request, async () => Response.json(
+    { reason: 'warming', retryAfterSeconds: 70 }, { status: 503, headers: { 'Retry-After': '90' } },
+  ));
+  assert.equal(down.code, 'FAUCET_HTTP_503');
+  assert.equal(down.delay, 90_000);
+  assert.match(down.message, /HTTP 503 \(warming\)/);
+});
+
+test('a timeout during pending claim recovery keeps the runner active and reuses the signed request', async t => {
+  const sent = [];
+  const mode = [];
+  let unavailable = false;
+  const { runner } = fixture(t, {
+    preflight: async reconciling => {
+      mode.push(reconciling);
+      if (unavailable) throw Object.assign(new TestnetError('TIMEOUT', 'Faucet relayed no response.'), { delay: 120_000 });
+      return { grant: 10 };
+    },
+    submitClaim: async ({ address, nonce, signature }) => {
+      sent.push({ address, nonce, signature });
+      return sent.length === 1
+        ? { stage: 'pending', tx: TX, message: 'Included, waiting for finality.' }
+        : { stage: 'finalized', tx: TX, grant: 10 };
+    },
+  });
+  runner.createBurner();
+  runner.start('live');
+  await until(() => runner.view('live').status === 'Checking finality' && runner.view('live').due);
+  unavailable = true;
+  await runner.step('live');
+  const pending = runner.view('live');
+  assert.equal(pending.active, true);
+  assert.equal(pending.status, 'Waiting to check claim');
+  assert.equal(pending.issueCode, 'TIMEOUT');
+  assert.ok(pending.due - Date.now() >= 119_000);
+  assert.equal(sent.length, 1);
+  unavailable = false;
+  await runner.step('live');
+  assert.equal(runner.view('live').total.claims, 1);
+  assert.deepEqual(mode, [false, true, true]);
+  assert.deepEqual(sent[0], sent[1]);
 });
 
 test('an online gateway without advertised enrollment never requests a challenge', async () => {

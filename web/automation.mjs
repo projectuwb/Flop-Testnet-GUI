@@ -1,15 +1,16 @@
 import { createHash, createPrivateKey, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { inferenceSettings, runInference } from './inference.mjs';
+import { inferenceSettings, probeMiner, runInference } from './inference.mjs';
 import { createGateway, gatewayCredential } from './gateway.mjs';
 import { decryptBackup, encryptBackup } from './wallet-backup.mjs';
 import {
   accountBytes, burnerAddress, challenge, COOLDOWN, preflight, signClaim, submitClaim,
-  TestnetError, validateMobileSignature,
+  TestnetError, temporaryTestnetError, validateMobileSignature,
 } from './testnet.mjs';
 
 const RETRY_PENDING = 60_000;
+const RETRY_STATUS_MAX = 300_000;
 const RETRY_ENROLLMENT = 300_000;
 const FINALITY_CHECK_LIMIT = 10;
 const emptyStats = () => ({ claims: 0, received: 0, inferences: 0, spent: 0, gatewaySpent: 0, issues: 0 });
@@ -243,13 +244,42 @@ export class Automation {
     this.save();
   }
 
+  async checkFaucet() {
+    const availability = await this.upstream.preflight(false);
+    return availability.wait
+      ? { message: availability.message || 'Faucet is waiting.', next: Date.now() + availability.wait }
+      : { message: `Faucet is open and reports a ${availability.grant} test FLOP grant. Wallet eligibility is checked when claiming.` };
+  }
+
+  async checkInference(route) {
+    if (route === 'direct') {
+      const settings = this.db.live.inference;
+      if (!settings) return { message: 'Configure a direct miner to check its session endpoint.' };
+      const status = await probeMiner(settings);
+      return { message: `Miner session endpoint responded (HTTP ${status}). The direct route verifies model, calibration and balance before spending.` };
+    }
+    if (route !== 'gateway') throw new Error('Choose a supported inference route.');
+    const service = await this.gateway.discover();
+    const credential = this.readGateway();
+    if (credential) {
+      await this.gateway.inspect(credential);
+      return { message: `Gateway, credential and model ${credential.model} verified. This check spent no test FLOP.` };
+    }
+    return {
+      message: service.enrollment
+        ? 'Gateway is reachable and advertises enrollment. The runner can request a key after a finalized grant.'
+        : 'Gateway is reachable. FLOP is currently offering inference to existing keys. New wallet enrollment is unavailable.',
+    };
+  }
+
   view(mode) {
-    const { busy, active, status, stats, issue, issueCode, started, due, options, steps } = this.runs[mode];
+    const { busy, active, status, stats, issue, issueCode, started, due, options, steps, lastFaucetCheck, lastClaimCheck } = this.runs[mode];
     const { total, events, wallet } = this.db[mode];
     const claim = mode === 'live' ? this.claim : null;
     const request = claim?.request;
     return {
       mode, busy, active, status, stats, issue, issueCode, started, due, options, total, events, wallet,
+      lastFaucetCheck, lastClaimCheck,
       gatewayModel: this.db.live.gatewayModel?.address === this.address && existsSync(this.gatewayFile) ? this.db.live.gatewayModel.model : null,
       gatewayPending: !!claim?.gatewayRequest,
       steps: Object.entries(TESTNET_STEPS).map(([id, label]) => ({
@@ -290,7 +320,8 @@ export class Automation {
     }
     Object.assign(run, {
       active: true, status: 'Starting', started: Date.now(), stats: emptyStats(), issue: null,
-      pendingChecks: 0, gatewayChecks: 0, reserved: 0, issueCode: null, steps: {},
+      pendingChecks: 0, faucetFailures: 0, gatewayChecks: 0, reserved: 0, issueCode: null, steps: {},
+      lastFaucetCheck: null, lastClaimCheck: null,
       options: infer ? { cap, cost, budget, infer, route } : null,
     });
     this.report('wallet', 'done', this.db.live.wallet.kind === 'laptop' ? 'Laptop burner selected' : 'SubWallet selected');
@@ -310,7 +341,13 @@ export class Automation {
     if (!run.active) return;
     run.due = Date.now() + delay;
     clearTimeout(run.timer);
-    run.timer = setTimeout(() => void this.step(mode), Math.min(delay, 2_147_483_647));
+    const wake = () => {
+      if (!run.active) return;
+      const remaining = run.due - Date.now();
+      if (remaining > 0) run.timer = setTimeout(wake, Math.min(remaining, 2_147_483_647));
+      else void this.step(mode);
+    };
+    run.timer = setTimeout(wake, Math.min(delay, 2_147_483_647));
   }
 
   async step(mode) {
@@ -376,13 +413,35 @@ export class Automation {
       this.schedule('live', claim.next - Date.now());
       return;
     }
-    run.status = 'Verifying faucet';
-    const availability = await this.upstream.preflight(!!claim.request?.submitted, this.report.bind(this));
-    if (!run.active) return;
-    if (availability.wait) {
-      const message = 'The faucet is temporarily closed. The laptop will check again in five minutes.';
+    const reconciling = !!(claim.request?.signature && (claim.request.submitted || claim.request.reportedPending));
+    run.status = reconciling ? 'Checking finality' : 'Verifying faucet';
+    run.lastFaucetCheck = Date.now();
+    let availability;
+    try {
+      availability = await this.upstream.preflight(reconciling, this.report.bind(this));
+      run.faucetFailures = 0;
+    } catch (error) {
+      if (!run.active) return;
+      if (!temporaryTestnetError(error.code)) throw error;
+      run.faucetFailures++;
+      const delay = Math.max(error.delay ?? 0, Math.min(RETRY_STATUS_MAX, RETRY_PENDING * 2 ** Math.min(run.faucetFailures - 1, 4)));
+      const message = error.message + (reconciling ? ' The saved claim will be checked again.' : ' The runner will try the status check again.');
       if (run.issue !== message) this.record('live', 'error', message);
       run.issue = message;
+      run.issueCode = error.code;
+      run.status = reconciling ? 'Waiting to check claim' : 'Waiting for faucet';
+      const check = Object.entries(run.steps).find(([, stage]) => stage.state === 'failed')?.[0] ?? 'faucet';
+      this.report(check, 'waiting', message, error.code);
+      if (reconciling) this.report('finality', 'waiting', 'Original signed claim saved for recovery.');
+      this.schedule('live', delay);
+      return;
+    }
+    if (!run.active) return;
+    if (availability.wait) {
+      const message = availability.message || 'The faucet is temporarily closed.';
+      if (run.issue !== message) this.record('live', 'info', message);
+      run.issue = message;
+      run.issueCode = availability.reason ?? null;
       run.status = 'Waiting for faucet';
       this.report('faucet', 'waiting', message);
       this.schedule('live', availability.wait);
@@ -410,12 +469,13 @@ export class Automation {
       this.report('claim', 'waiting', 'Review and sign this claim in SubWallet.');
       return;
     }
-    run.status = request.tx ? 'Checking finality' : 'Submitting claim';
     const resuming = request.submitted || request.reportedPending;
+    run.status = resuming ? 'Checking finality' : 'Submitting claim';
     this.report(resuming ? 'finality' : 'claim', 'working',
       resuming ? 'Checking the original signed request' : 'Sending the signed claim to the faucet');
     request.submitted = true;
     this.save();
+    run.lastClaimCheck = Date.now();
     const result = await this.upstream.submitClaim(request);
     if (result.tx) request.tx = result.tx;
     if (result.stage === 'finalized') {
@@ -436,27 +496,27 @@ export class Automation {
       return;
     }
     if (result.stage === 'pending' || resuming) {
-      run.issue = result.stage === 'pending'
-        ? result.message : 'The original request is still unresolved. The app will keep its nonce.';
+      run.issue = result.stage === 'pending' ? result.message : result.message + ' The original signed claim is still saved.';
       run.status = 'Checking finality';
       run.issueCode = result.code ?? null;
       this.report('claim', request.tx ? 'done' : 'waiting', request.tx ? 'The faucet issued a transaction.' : 'Preserving the signed claim while the outcome is unknown.');
       this.report('finality', 'waiting', run.issue, run.issueCode);
       run.pendingChecks = (run.pendingChecks ?? 0) + 1;
-      if (run.pendingChecks >= FINALITY_CHECK_LIMIT) {
-        run.issue = 'Finality is still unknown. Start again to check the original request.';
+      if (resuming && result.stage === 'refused') {
         this.report('finality', 'failed', run.issue, run.issueCode);
         this.record('live', 'error', run.issue, undefined, request.tx);
         this.stop('live', 'Needs attention');
         return;
       }
-      if (!request.reportedPending) {
+      if (request.lastPendingCode !== (result.code ?? null) || !request.reportedPending) {
         request.reportedPending = true;
-        this.record('live', 'error', result.message, undefined, request.tx);
+        request.lastPendingCode = result.code ?? null;
+        this.record('live', temporaryTestnetError(result.code) ? 'error' : 'info', run.issue, undefined, request.tx);
       } else {
         this.save();
       }
-      this.schedule('live', Math.max(RETRY_PENDING, result.delay ?? 0));
+      const interval = run.pendingChecks >= FINALITY_CHECK_LIMIT ? RETRY_STATUS_MAX : RETRY_PENDING;
+      this.schedule('live', Math.max(interval, result.delay ?? 0));
       return;
     }
     delete claim.request;

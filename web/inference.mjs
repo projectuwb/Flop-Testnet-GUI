@@ -23,17 +23,7 @@ export function inferenceSettings(body) {
   return { miner: body.miner, endpoint: endpoint.href, model: body.model };
 }
 
-export async function runInference(settings, key, options) {
-  const [{ FlopClient, runDirectSession }, { Keyring }, { cryptoWaitReady }] = await Promise.all([
-    import('@flop-labs/sdk'), import('@polkadot/keyring'), import('@polkadot/util-crypto'),
-  ]);
-  await cryptoWaitReady();
-  const seed = Buffer.from(createPrivateKey(key).export({ format: 'jwk' }).d, 'base64url');
-  const signer = new Keyring({ type: 'ed25519', ss58Format: 42 }).addFromSeed(seed);
-  seed.fill(0);
-  if (accountBytes(signer.address).equals(accountBytes(settings.miner))) {
-    throw new Error('Choose a miner account independent of the laptop wallet.');
-  }
+export async function probeMiner(settings) {
   let probe;
   try {
     probe = await fetch(settings.endpoint.replace(/\/$/, '') + '/session/info', {
@@ -46,6 +36,21 @@ export async function runInference(settings, key, options) {
   if (!probe.ok && ![401, 403].includes(probe.status)) {
     throw new Error(`The miner’s session endpoint returned HTTP ${probe.status}. Check the HTTPS session URL.`);
   }
+  return probe.status;
+}
+
+export async function runInference(settings, key, options) {
+  const [{ FlopClient, runDirectSession }, { Keyring }, { cryptoWaitReady }] = await Promise.all([
+    import('@flop-labs/sdk'), import('@polkadot/keyring'), import('@polkadot/util-crypto'),
+  ]);
+  await cryptoWaitReady();
+  const seed = Buffer.from(createPrivateKey(key).export({ format: 'jwk' }).d, 'base64url');
+  const signer = new Keyring({ type: 'ed25519', ss58Format: 42 }).addFromSeed(seed);
+  seed.fill(0);
+  if (accountBytes(signer.address).equals(accountBytes(settings.miner))) {
+    throw new Error('Choose a miner account independent of the laptop wallet.');
+  }
+  await probeMiner(settings);
 
   // The SDK watches finalized submissions over WebSocket and validates the
   // named miner's finalized calibration, model identity and signed turn.
