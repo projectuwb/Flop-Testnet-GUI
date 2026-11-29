@@ -8,6 +8,8 @@ let token = fragment.get('access') || sessionStorage.getItem('flop-access');
 let lifetime = false;
 let snapshot, busy = false, wallet;
 let reviewedBackup, previousSteps;
+let connected = false, lastContact, connectionIssue;
+const onLaptop = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
 
 if (fragment.has('access') || fragment.has('pair')) history.replaceState(null, '', location.pathname);
 if (token) sessionStorage.setItem('flop-access', token);
@@ -15,20 +17,54 @@ if (token) sessionStorage.setItem('flop-access', token);
 async function api(path, body) {
   const headers = token ? { Authorization: 'Bearer ' + token } : {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const response = await fetch('/api/' + path, {
-    headers,
-    method: body === undefined ? 'GET' : 'POST',
-    body: body === undefined ? undefined : JSON.stringify(body),
-    cache: 'no-store',
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || 'The laptop returned an unexpected response.');
+  let response;
+  try {
+    response = await fetch('/api/' + path, {
+      headers,
+      method: body === undefined ? 'GET' : 'POST',
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: body === undefined && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(7500) : undefined,
+      cache: 'no-store',
+    });
+  } catch (error) {
+    throw Object.assign(new Error(error.name === 'TimeoutError' ? 'The dashboard request timed out.' : 'The dashboard server did not respond.'), {
+      code: error.name === 'TimeoutError' ? 'DASHBOARD_TIMEOUT' : 'DASHBOARD_UNREACHABLE',
+    });
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !Object.keys(data).length) {
+    throw Object.assign(new Error(data.error || 'The laptop returned an unexpected response.'), {
+      code: response.status === 401 ? 'DASHBOARD_SESSION_EXPIRED' : 'DASHBOARD_HTTP_' + response.status,
+    });
+  }
   return data;
 }
 
 function showError(message) {
   text('notice', message);
   show('notice', true);
+}
+
+function disconnected(error) {
+  connected = false;
+  connectionIssue = error.code || 'DASHBOARD_UNEXPECTED_ERROR';
+  text('connection', 'Disconnected');
+  el('connection').className = 'badge bad';
+  if (connectionIssue === 'DASHBOARD_SESSION_EXPIRED') {
+    showError(onLaptop
+      ? 'This tab’s launcher session has expired. Switch to the tab opened by Open FLOP Console.cmd.'
+      : 'This phone session has expired. Create a new pairing QR on the laptop.');
+  } else if (['DASHBOARD_UNREACHABLE', 'DASHBOARD_TIMEOUT'].includes(connectionIssue)) {
+    const lead = connectionIssue === 'DASHBOARD_TIMEOUT' ? 'The local dashboard is taking too long to reply.' : 'The browser can’t reach the local dashboard service.';
+    showError(onLaptop
+      ? lead + ' Open FLOP Console.cmd and leave its window running. You can minimize it.'
+      : 'The phone can’t reach the laptop dashboard. Check Tailscale and that the laptop’s FLOP Console launcher is running.');
+  } else {
+    showError(error.message + ' (' + connectionIssue + ')');
+  }
+  el('notice').dataset.disconnect = 'true';
+  render();
+  el('copy-diagnostics').disabled = false;
 }
 
 const stepLabels = { waiting: 'Waiting', working: 'In progress', done: 'Done', failed: 'Failed', skipped: 'Skipped' };
@@ -104,15 +140,15 @@ function render() {
   show('power-controls', power.supported && (snapshot.desktop || power.enabled));
   show('power-option', snapshot.desktop);
   if (!busy) el('keep-awake').checked = power.enabled;
-  el('keep-awake').disabled = busy;
+  el('keep-awake').disabled = busy || !connected;
   const powerMessages = {
     idle: power.enabled ? 'Windows will stay awake when the runner starts.' : '',
     starting: 'Requesting Windows awake mode…',
     active: 'Windows awake mode is active. Your screen can turn off.',
     failed: 'Windows awake mode failed. Use Windows power settings to keep the laptop awake.',
   };
-  text('power-status', powerMessages[power.status]);
-  el('power-status').classList.toggle('bad', power.status === 'failed');
+  text('power-status', connected ? powerMessages[power.status] : 'Reconnect to the launcher to change this setting.');
+  el('power-status').classList.toggle('bad', connected && power.status === 'failed');
   const state = snapshot.live;
   renderProgress(state);
   const stats = lifetime ? state.total : state.stats;
@@ -121,11 +157,11 @@ function render() {
   show('issue', !!state.issue);
   text('issue', state.issue || '');
   show('approval', !!state.approval);
-  el('approve').disabled = busy || !state.approval;
+  el('approve').disabled = busy || !connected || !state.approval;
   const configured = !!state.wallet;
   const walletLabel = state.wallet?.kind === 'laptop' ? 'Laptop burner' : 'SubWallet';
   text('wallet-status', configured ? walletLabel + ' · ' + state.wallet.address : 'Choose a wallet to claim test FLOP.');
-  const locked = busy || state.active || state.busy;
+  const locked = !connected || busy || state.active || state.busy;
   const laptopWallet = state.wallet?.kind === 'laptop';
   const canInfer = laptopWallet && !state.inferenceHold;
   if (!canInfer) el('infer').checked = false;
@@ -171,9 +207,20 @@ function render() {
     ? 'Give your phone private access to this laptop’s dashboard.'
     : 'Paired to the laptop. Keep the laptop awake to run automation.');
   el('start').disabled = locked || !configured;
-  el('stop').disabled = busy || !state.active;
+  el('stop').disabled = busy || !connected || !state.active;
+  for (const id of ['pair', 'forget']) el(id).disabled = busy || !connected;
   for (const input of el('settings').elements) input.disabled = locked;
   text('next', state.due ? 'Next check ' + time.format(state.due) : '');
+  const balance = snapshot.walletBalance;
+  const balanceDetail = {
+    unselected: 'Select a wallet',
+    checking: 'Checking finalized balance…',
+    verified: 'Verified ' + (balance.checkedAt ? time.format(balance.checkedAt) : ''),
+    stale: balance.checkedAt ? 'Refresh failed · last verified ' + time.format(balance.checkedAt) : 'Balance unavailable',
+  };
+  text('wallet-balance', balance.value === undefined ? '—' : balance.value + ' FLOP');
+  text('wallet-balance-status', balance.status === 'checking' && balance.checkedAt
+    ? 'Refreshing · last verified ' + time.format(balance.checkedAt) : balanceDetail[balance.status]);
   text('claims', number.format(stats.claims));
   text('received', number.format(stats.received) + ' FLOP received');
   text('inferences', number.format(stats.inferences));
@@ -189,6 +236,9 @@ function render() {
 async function refresh() {
   const data = await api('state');
   snapshot = data;
+  connected = true;
+  lastContact = Date.now();
+  connectionIssue = null;
   text('connection', snapshot.desktop ? 'Laptop connected' : 'Phone paired');
   el('connection').className = 'badge good';
   render();
@@ -204,7 +254,8 @@ function act(task) {
       await task();
       await refresh();
     } catch (error) {
-      showError(error.message);
+      if (['DASHBOARD_UNREACHABLE', 'DASHBOARD_TIMEOUT', 'DASHBOARD_SESSION_EXPIRED'].includes(error.code)) disconnected(error);
+      else showError(error.message);
     } finally {
       busy = false;
       render();
@@ -222,16 +273,17 @@ async function subwallet() {
 }
 
 el('copy-diagnostics').onclick = async () => {
-  if (!snapshot) return;
-  const { runtime, live } = snapshot;
+  const { runtime, live } = snapshot ?? {};
   const report = [
     'FLOP Console · Testnet diagnostics',
     'Time: ' + new Date().toISOString(),
-    'Runner: ' + live.status,
-    'Laptop: ' + runtime.platform + ' · Node ' + runtime.node,
-    ...(live.issue ? ['Issue: ' + live.issue, ...(live.issueCode ? ['Code: ' + live.issueCode] : [])] : []),
+    ...(live ? ['Last known runner status: ' + live.status] : []),
+    ...(runtime ? ['Laptop: ' + runtime.platform + ' · Node ' + runtime.node] : []),
+    'Dashboard connection: ' + (connectionIssue || 'connected'),
+    ...(lastContact ? ['Last dashboard reply: ' + new Date(lastContact).toISOString()] : []),
+    ...(live?.issue ? ['Issue: ' + live.issue, ...(live.issueCode ? ['Code: ' + live.issueCode] : [])] : []),
     ...(!el('notice').hidden ? ['Dashboard message: ' + el('notice').textContent] : []),
-    ...live.steps.map(step => step.label + ' · ' + stepLabels[step.state] + (step.detail ? ' · ' + step.detail : '')),
+    ...(live?.steps ?? []).map(step => step.label + ' · ' + stepLabels[step.state] + (step.detail ? ' · ' + step.detail : '')),
   ].join('\n');
   try {
     await navigator.clipboard.writeText(report);
@@ -417,13 +469,7 @@ async function monitor() {
       show('notice', false);
     }
   } catch (error) {
-    text('connection', 'Disconnected');
-    el('connection').className = 'badge bad';
-    el('notice').dataset.disconnect = 'true';
-    showError(error.message === 'Failed to fetch'
-      ? 'The laptop dashboard is unreachable. Make sure the laptop is awake.'
-      : error.message);
-    for (const id of ['start', 'stop', 'approve', 'wallet', 'burner', 'use-account']) el(id).disabled = true;
+    disconnected(error);
   } finally {
     setTimeout(monitor, 2000);
   }

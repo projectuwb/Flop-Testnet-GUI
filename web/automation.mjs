@@ -28,6 +28,7 @@ export class Automation {
     this.gatewayFile = join(directory, 'testnet-gateway.json');
     this.gateway = gateway;
     this.upstream = upstream;
+    this.balanceRevision = 0;
     this.db = existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : {
       live: { total: emptyStats(), events: [], claims: {} },
     };
@@ -424,6 +425,7 @@ export class Automation {
       delete claim.request;
       claim.next = Date.now() + COOLDOWN;
       claim.grantRemaining = grant;
+      this.balanceRevision++;
       run.issue = null;
       run.issueCode = null;
       run.status = 'Cooling down';
@@ -499,6 +501,7 @@ export class Automation {
     });
     if (!result) return;
     delete claim.inference;
+    this.balanceRevision++;
     this.report('receipt', 'done', 'Wallet-funded inference settled.');
     this.record('live', 'success', 'Verified inference settled.', s => {
       s.inferences++;

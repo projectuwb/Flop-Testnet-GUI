@@ -10,6 +10,7 @@ import QRCode from 'qrcode';
 import { Automation } from './automation.mjs';
 import { BACKUP_MAX_BYTES } from './wallet-backup.mjs';
 import { WindowsAwake } from './windows-awake.mjs';
+import { WalletBalance } from './wallet-balance.mjs';
 
 const exec = promisify(execFile);
 const random = () => randomBytes(32).toString('base64url');
@@ -66,7 +67,7 @@ async function tailscale(args) {
 export function createDashboard({
   directory = join(homedir(), '.flop-dashboard'),
   port = 8765, automation = new Automation(directory),
-  mobileOrigin = null, awake = new WindowsAwake(),
+  mobileOrigin = null, awake = new WindowsAwake(), walletBalance = new WalletBalance(),
 } = {}) {
   const desktop = random();
   const local = `http://127.0.0.1:${port}`;
@@ -148,6 +149,7 @@ export function createDashboard({
       return response(res, 200, {
         desktop: admin, hasBurner: admin && automation.hasBurner(),
         runtime: { node: process.versions.node, platform: process.platform },
+        walletBalance: walletBalance.view(automation.address, automation.balanceRevision),
         power: { supported: awake.supported, enabled: automation.keepAwake, status: awake.status },
         live: automation.view('live'),
       });
@@ -240,14 +242,17 @@ function openBrowser(url) {
   });
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+export function startDashboard() {
   const port = Number(process.env.FLOP_DASHBOARD_PORT || 8765);
   const { server, desktopUrl, automation } = createDashboard({
     port, directory: process.env.FLOP_DASHBOARD_HOME,
   });
   server.listen(port, '127.0.0.1', () => {
     if (process.argv.includes('--no-open')) console.log(desktopUrl);
-    else openBrowser(desktopUrl);
+    else {
+      console.log('FLOP Console is running. Keep this launcher window open. You can minimize it.');
+      openBrowser(desktopUrl);
+    }
   });
   server.on('error', error => {
     console.error(error.code === 'EADDRINUSE' ? 'The dashboard port is in use. Check for another running copy.' : error.message);
@@ -259,4 +264,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
       server.close();
     });
   }
+  return server;
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  startDashboard();
 }
