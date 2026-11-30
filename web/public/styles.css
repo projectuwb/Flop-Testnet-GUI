@@ -133,8 +133,7 @@ summary { cursor: pointer; color: var(--muted); font-size: .86rem; }
 .inference-grid { margin-bottom: 18px; }
 #manual-inference-form { display: grid; gap: 12px; margin-top: 18px; }
 #manual-inference-form button { justify-self: start; }
-#manual-prompt, #inference-diagnostics { width: 100%; font: inherit; color: #edf1fa; background: #0d1420; border: 1px solid var(--edge); border-radius: 8px; padding: 10px; }
-#inference-diagnostics { margin-top: 12px; }
+#manual-prompt { width: 100%; font: inherit; color: #edf1fa; background: #0d1420; border: 1px solid var(--edge); border-radius: 8px; padding: 10px; }
 #catalog-models, #inference-steps { padding-left: 1.25rem; }
 #catalog-models li, #inference-steps li { color: var(--muted); font-size: .86rem; overflow-wrap: anywhere; margin: 6px 0; }
 #inference-output-panel { margin-top: 18px; }

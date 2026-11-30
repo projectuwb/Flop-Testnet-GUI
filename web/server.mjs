@@ -246,8 +246,8 @@ export function createDashboard({
       case '/api/stop':
         if (body.mode !== undefined && body.mode !== 'live') throw new Error('Unknown runner.');
         if (path.endsWith('/start')) {
-          const { infer, route, cap, cost, budget } = body.options ?? {};
-          automation.start('live', { infer, route, cap, cost, budget });
+          const { infer, cap, cost, budget } = body.options ?? {};
+          automation.start('live', { infer, route: 'direct', cap, cost, budget });
         } else automation.stop('live');
         updateWakeRequest();
         break;

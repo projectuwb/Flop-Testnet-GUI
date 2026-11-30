@@ -82,10 +82,15 @@ test('stop lets an in-flight request finish without queuing a second claim', asy
 });
 
 test('uncertain wallet-funded inference records the channel and blocks repeat spending', async t => {
+  let funded = false;
   const { runner } = fixture(t, {
     preflight: async () => ({ grant: 10 }),
-    submitClaim: async () => ({ stage: 'finalized', tx: TX, grant: 10 }),
+    submitClaim: async () => {
+      funded = true;
+      return { stage: 'finalized', tx: TX, grant: 10 };
+    },
     runInference: async (_, _key, { prepare }) => {
+      if (!funded) return { needsFunds: true };
       await prepare({ channelId: TX, sessionSeed: 'private recovery data' });
       throw new Error('Settlement could not be confirmed.');
     },
@@ -96,9 +101,46 @@ test('uncertain wallet-funded inference records the channel and blocks repeat sp
   await until(() => runner.view('live').status === 'Needs attention');
   const state = runner.view('live');
   assert.equal(state.inferenceHold, TX);
+  assert.equal(state.total.claims, 1);
   assert.equal(state.total.inferences, 0);
   assert.doesNotMatch(JSON.stringify(state), /private recovery data/);
   assert.throws(() => runner.start('live', { infer: true }), /needs reconciliation/);
+});
+
+test('Console automation uses an existing burner balance even if a gateway route is supplied', async t => {
+  const { runner } = fixture(t, {
+    preflight: async () => assert.fail('The burner already has funds'),
+    runInference: async (_, _key, { cost, waitForFunds, prepare }) => {
+      assert.equal(cost, 0.1);
+      assert.equal(waitForFunds, true);
+      await prepare({ channelId: TX });
+      return { spent: 0.05, tx: TX };
+    },
+  });
+  runner.createBurner();
+  const port = 18795;
+  const { server, desktopUrl } = createDashboard({ automation: runner, port });
+  await new Promise(resolve => server.listen(port, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const desktop = new URL(desktopUrl);
+  const token = new URLSearchParams(desktop.hash.slice(1)).get('access');
+  const start = () => fetch(desktop.origin + '/api/start', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, Origin: desktop.origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ options: { infer: true, route: 'gateway' } }),
+  });
+  assert.equal((await start()).status, 400);
+  assert.equal(runner.view('live').active, false);
+  runner.configureInference({ miner: burnerAddress(makeKey()), endpoint: 'https://example.org', model: 'mining/model' });
+  assert.equal((await start()).status, 200);
+  await until(() => !runner.view('live').busy && runner.view('live').total.inferences === 1);
+  const state = runner.view('live');
+  assert.equal(state.options.route, 'direct');
+  assert.equal(state.stats.spent, 0.05);
+  assert.equal(state.stats.gatewaySpent, 0);
+  assert.equal(state.stats.claims, 0);
+  assert.equal(state.latestInference.mode, 'Automatic');
+  await runner.step('live');
+  assert.equal(runner.view('live').status, 'Completed');
 });
 
 test('a manual direct request shows verified output before counting the wallet settlement', async t => {

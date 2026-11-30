@@ -69,7 +69,6 @@ function disconnected(error) {
   el('notice').dataset.disconnect = 'true';
   render();
   el('copy-diagnostics').disabled = false;
-  el('copy-inference-diagnostics').disabled = false;
 }
 
 const stepLabels = { waiting: 'Waiting', working: 'In progress', done: 'Done', failed: 'Failed', skipped: 'Skipped' };
@@ -139,7 +138,6 @@ function events(items) {
 const routeLabels = { gateway: 'Gateway allowance', direct: 'Direct miner · burner balance' };
 
 function renderInference(workflow) {
-  el('copy-inference-diagnostics').disabled = false;
   text('inference-status', workflow?.message ?? 'Every request shows its route, output and settlement status here.');
   el('inference-status').classList.toggle('bad', workflow?.phase === 'Needs attention');
   text('inference-metadata', workflow ? [workflow.phase, workflow.mode, routeLabels[workflow.route], workflow.model,
@@ -222,6 +220,8 @@ function render() {
       ? 'A saved gateway request is awaiting its receipt.'
     : !laptopWallet
       ? 'Select the laptop burner in Console to run inference.'
+      : el('route').value === 'direct' && state.inference
+        ? 'Saved direct miner · ' + state.inference.model
       : state.gatewayModel
         ? 'Saved gateway model · ' + state.gatewayModel
         : 'The gateway requires a testnet key. New keys can be requested after a finalized grant when enrollment is open.';
@@ -230,8 +230,11 @@ function render() {
     ? 'Requests use your gateway key’s allowance.'
     : 'Requests use the burner wallet’s test FLOP. Testnet transaction fees are additional.' : '');
   show('automation-inference-summary', !!canInfer && el('infer').checked);
-  text('automation-inference-summary', routeLabels[el('route').value] + ' · ' + el('cap').value + ' session(s) · ' +
-    el('cost').value + ' FLOP cap · ' + el('budget').value + ' FLOP budget. Edit in Inference.');
+  text('automation-inference-summary', state.gatewayPending
+    ? 'Check the saved gateway receipt in Inference before spending from the burner.'
+    : !state.inference ? 'Set up a direct miner in Inference to spend from the burner.'
+    : state.inference.model + ' · ' + el('cap').value + ' session(s) · ' + el('cost').value +
+      ' FLOP cap · ' + el('budget').value + ' FLOP budget. Edit in Inference.');
   const manualLocked = locked || !canInfer || state.pending || state.gatewayPending;
   el('send-inference').disabled = manualLocked;
   el('manual-prompt').disabled = manualLocked;
@@ -282,7 +285,7 @@ function render() {
   text('progress-label', !lifetime && state.options ? 'of ' + state.options.cap + ' planned' : 'Completed');
   text('spent', flopNumber.format(stats.spent));
   text('gateway-spent', flopNumber.format(stats.gatewaySpent ?? 0));
-  text('budget-label', 'From the burner wallet');
+  text('budget-label', 'Settled inference · fees separate');
   text('issues', number.format(stats.issues));
   text('issue-label', stats.issues ? 'See activity for details' : 'No issues recorded');
   events(state.events);
@@ -327,9 +330,10 @@ async function subwallet() {
   return wallet;
 }
 
-async function copyDiagnostics(button, fallback) {
+el('copy-diagnostics').onclick = async () => {
   const { runtime, live } = snapshot ?? {};
   const workflow = live?.latestInference;
+  const balance = snapshot?.walletBalance;
   const report = [
     'FLOP Console · Testnet diagnostics',
     'Time: ' + new Date().toISOString(),
@@ -345,6 +349,13 @@ async function copyDiagnostics(button, fallback) {
     ...(live?.due ? ['Next scheduled check: ' + new Date(live.due).toISOString()] : []),
     ...(lastManualCheck ? ['Manual check: ' + lastManualCheck] : []),
     ...(lastInferenceCheck ? ['Inference readiness: ' + lastInferenceCheck] : []),
+    ...(balance?.value === undefined ? [] : ['Burner or selected wallet balance: ' + balance.value + ' test FLOP · ' + balance.status]),
+    ...(live ? ['Current run totals: ' + live.stats.received + ' FLOP claimed · ' + live.stats.inferences +
+      ' settled inference sessions · ' + live.stats.spent + ' FLOP spent from burner · ' + (live.stats.gatewaySpent ?? 0) + ' gateway FLOP used'] : []),
+    ...(live?.options ? ['Run limits: ' + routeLabels[live.options.route] + ' · ' + live.options.cap + ' session(s) · ' +
+      live.options.cost + ' FLOP cap · ' + live.options.budget + ' FLOP budget'] : []),
+    ...(live?.gatewayPending ? ['Gateway recovery: saved receipt pending'] : []),
+    ...(live?.inferenceHold ? ['Direct miner recovery: channel ' + live.inferenceHold] : []),
     ...(live?.issue ? ['Issue: ' + live.issue, ...(live.issueCode ? ['Code: ' + live.issueCode] : [])] : []),
     ...(!el('notice').hidden ? ['Dashboard message: ' + el('notice').textContent] : []),
     ...(live?.steps ?? []).map(step => step.label + ' · ' + stepLabels[step.state] + (step.detail ? ' · ' + step.detail : '')),
@@ -360,21 +371,20 @@ async function copyDiagnostics(button, fallback) {
     ] : []),
     ...(live?.events?.length ? [
       '', 'Recent activity (UTC)',
-      ...live.events.slice(0, 10).map(event => new Date(event.time).toISOString() + ' · ' + event.level + ' · ' + event.message),
+      ...live.events.slice(0, 10).map(event => new Date(event.time).toISOString() + ' · ' + event.level + ' · ' + event.message +
+        (event.tx ? ' · transaction ' + event.tx : '')),
     ] : []),
   ].join('\n');
   try {
     await navigator.clipboard.writeText(report);
-    text(button, 'Copied');
-    setTimeout(() => text(button, 'Copy diagnostics'), 1800);
+    text('copy-diagnostics', 'Copied');
+    setTimeout(() => text('copy-diagnostics', 'Copy diagnostics'), 1800);
   } catch {
-    el(fallback).value = report;
-    show(fallback, true);
-    el(fallback).select();
+    el('diagnostics').value = report;
+    show('diagnostics', true);
+    el('diagnostics').select();
   }
 }
-el('copy-diagnostics').onclick = () => copyDiagnostics('copy-diagnostics', 'diagnostics');
-el('copy-inference-diagnostics').onclick = () => copyDiagnostics('copy-inference-diagnostics', 'inference-diagnostics');
 
 async function manualCheck(path, body, output = 'manual-check-result') {
   if (!connected || manualCheckBusy) return;
@@ -534,13 +544,27 @@ el('miner-settings').onsubmit = event => {
 
 el('start').onclick = () => {
   const infer = !el('inference-option').hidden && el('infer').checked;
+  if (infer && snapshot.live.gatewayPending) {
+    selectTab('inference');
+    el('resume-inference').focus();
+    return;
+  }
+  if (infer && !snapshot.live.inference) {
+    selectTab('inference');
+    if (snapshot.desktop) {
+      el('miner-details').open = true;
+      el('miner').focus();
+    }
+    showError('Set up a direct miner on the laptop before starting burner-funded inference.');
+    return;
+  }
   if (infer && !el('settings').checkValidity()) {
     selectTab('inference');
     el('settings').reportValidity();
     return;
   }
   void act(() => api('start', { options: {
-    cap: el('cap').valueAsNumber, cost: el('cost').valueAsNumber, budget: el('budget').valueAsNumber, infer, route: el('route').value,
+    cap: el('cap').valueAsNumber, cost: el('cost').valueAsNumber, budget: el('budget').valueAsNumber, infer,
   } }))();
 };
 el('stop').onclick = act(() => api('stop', {}));

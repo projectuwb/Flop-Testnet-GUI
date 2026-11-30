@@ -70,7 +70,7 @@
             <select id="account" aria-label="SubWallet account"></select>
             <button id="use-account" type="button" class="secondary">Use account</button>
           </div>
-          <label id="inference-option" hidden><input id="infer" type="checkbox"> Include capped inference</label>
+          <label id="inference-option" hidden><input id="infer" type="checkbox"> Spend burner FLOP on capped inference</label>
           <p id="automation-inference-summary" class="hint" hidden></p>
         </div>
         <div id="approval" class="alert warn" hidden>
@@ -148,7 +148,7 @@
       <div class="grid inference-grid">
         <section class="card runner" aria-labelledby="inference-title">
           <div class="section-top">
-            <div><h2 id="inference-title">Inference</h2><p>Choose a route and set limits for manual requests and console automation.</p></div>
+            <div><h2 id="inference-title">Inference</h2><p>Set limits for Console automation and choose a route for manual requests.</p></div>
           </div>
           <p id="inference-block" class="alert warn"></p>
           <details id="gateway-details" hidden>
@@ -168,10 +168,10 @@
               <button class="secondary" id="save-miner">Save miner</button>
             </form>
           </details>
-          <label id="route-option" hidden>Inference route
+          <label id="route-option" hidden>Manual inference route
             <select id="route">
-              <option value="gateway">FLOP gateway allowance</option>
               <option value="direct">Direct miner · burner balance</option>
+              <option value="gateway">FLOP gateway allowance</option>
             </select>
           </label>
           <p id="route-help" class="hint"></p>
@@ -210,12 +210,10 @@
       <section class="card progress" aria-labelledby="inference-progress-title">
         <div class="section-top">
           <div><h2 id="inference-progress-title">Inference workflow</h2><p id="inference-status" role="status">Every request shows its route, output and settlement status here.</p></div>
-          <button id="copy-inference-diagnostics" class="secondary" type="button" disabled>Copy diagnostics</button>
         </div>
         <p id="inference-metadata" class="hint"></p>
         <ol id="inference-steps"></ol>
         <div id="inference-output-panel" hidden><h3>Model output</h3><pre id="inference-output"></pre></div>
-        <textarea id="inference-diagnostics" rows="6" aria-label="Copyable inference diagnostics" readonly hidden></textarea>
       </section>
     </div>
   </main>

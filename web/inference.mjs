@@ -51,8 +51,6 @@ export async function runInference(settings, key, options) {
   if (accountBytes(signer.address).equals(accountBytes(settings.miner))) {
     throw new Error('Choose a miner account independent of the laptop wallet.');
   }
-  await probeMiner(settings);
-
   // The SDK watches finalized submissions over WebSocket and validates the
   // named miner's finalized calibration, model identity and signed turn.
   const client = await FlopClient.createWithKeypair(RPC.replace('https:', 'wss:'), signer, { expectedGenesisHash: GENESIS });
@@ -62,8 +60,11 @@ export async function runInference(settings, key, options) {
     const balance = await finalized.query.system.account(signer.address);
     const escrow = flopRaw(options.cost);
     if (BigInt(balance.data.free.toString()) <= escrow) {
+      if (options.waitForFunds) return { needsFunds: true };
       throw new Error('Finalized balance cannot cover the requested escrow and fees.');
     }
+    if (!options.active()) return null;
+    await probeMiner(settings);
     if (!options.active()) return null;
     const chat = {
       version: 'flop.chat-turn.v2', model: settings.model, max_tokens: 128,

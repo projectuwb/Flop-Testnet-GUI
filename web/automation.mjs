@@ -385,14 +385,17 @@ export class Automation {
     const resume = options.resume === true;
     const route = options.route ?? (this.db.live.inference ? 'direct' : 'gateway');
     if (!['gateway', 'direct'].includes(route)) throw new Error('Choose a supported inference route.');
-    if (infer && (this.db.live.wallet.kind !== 'laptop' || (route === 'direct' && !this.db.live.inference))) {
-      throw new Error('Select the laptop burner and configure your inference route before starting.');
+    if (infer && this.db.live.wallet.kind !== 'laptop') {
+      throw new Error('Select the laptop burner before starting inference.');
+    }
+    if (infer && route === 'direct' && !this.db.live.inference) {
+      throw new Error('Set up a direct miner in Inference before starting burner-funded inference.');
     }
     if (infer && this.claim.inference) {
       throw new Error('The prior inference channel needs reconciliation before the app can spend again.');
     }
     if (infer && route !== 'gateway' && this.claim.gatewayRequest) {
-      throw new Error('Resume the gateway route to reconcile its pending request before using a direct miner.');
+      throw new Error('Use Check saved receipt in Inference to resolve the pending gateway request before spending from the burner.');
     }
     if (manual && !resume && (this.claim?.gatewayRequest || this.claim?.request?.signature)) {
       throw new Error('Resolve the saved claim or inference request before submitting another request.');
@@ -503,10 +506,8 @@ export class Automation {
         await this.inferWithGateway(run, claim);
         return;
       }
-      if (route === 'direct' && flopMicros(claim.grantRemaining ?? 0) >= costMicros) {
-        await this.infer(run, claim);
-        return;
-      }
+      if (route === 'direct' && await this.infer(run, claim)) return;
+      if (!run.active) return;
     }
     if (claim.next && claim.next > Date.now() && !claim.request?.signature) {
       run.status = 'Cooling down';
@@ -593,7 +594,7 @@ export class Automation {
     const result = await this.upstream.submitClaim(request);
     if (result.tx) request.tx = result.tx;
     if (result.stage === 'finalized') {
-      this.completeClaim(run, claim, request, result, 'Faucet reported a finalized');
+      this.completeClaim(run, claim, request, result, 'Faucet finalized');
       return;
     }
     if (result.stage === 'pending' || resuming) {
@@ -645,6 +646,7 @@ export class Automation {
     if (burnerAddress(key) !== this.address) throw new Error('The selected burner does not match the local key.');
     const result = await this.upstream.runInference(this.db.live.inference, key, {
       cost, prompt, index: run.stats.inferences,
+      waitForFunds: !run.options.manual,
       active: () => run.active,
       prepare: async intent => {
         if (!run.active) throw new Error('The runner stopped before escrow was submitted.');
@@ -664,9 +666,15 @@ export class Automation {
         this.report('receipt', 'working', 'Waiting for settlement');
       },
     });
+    if (result?.needsFunds) {
+      const message = 'Finalized burner balance needs to exceed the escrow cap. Monitoring the faucet for funds.';
+      this.traceInference(run, 'Waiting for funds', message);
+      this.report('inference', 'waiting', message);
+      return false;
+    }
     if (!result) {
       this.traceInference(run, 'Stopped', 'Runner stopped before the inference request was submitted.');
-      return;
+      return true;
     }
     delete claim.inference;
     this.balanceRevision++;
@@ -684,6 +692,7 @@ export class Automation {
       run.inferenceStartedAt = null;
       this.schedule('live', 5000);
     }
+    return true;
   }
 
   async inferWithGateway(run, claim) {
