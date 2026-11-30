@@ -333,11 +333,12 @@ function render() {
     unselected: 'Select a wallet',
     checking: 'Checking finalized balance…',
     verified: 'Verified ' + (balance.checkedAt ? time.format(balance.checkedAt) : ''),
-    stale: balance.checkedAt ? 'Refresh failed · last verified ' + time.format(balance.checkedAt) : 'Balance unavailable',
+    stale: balance.checkedAt ? 'Refresh failed · last verified ' + time.format(balance.checkedAt) : 'Balance unavailable · retrying',
   };
   text('wallet-balance', balance.value === undefined ? '—' : balance.value + ' FLOP');
   text('wallet-balance-status', balance.status === 'checking' && balance.checkedAt
     ? 'Refreshing · last verified ' + time.format(balance.checkedAt) : balanceDetail[balance.status]);
+  el('wallet-balance-status').title = balance.issue ?? '';
   text('claims', number.format(stats.claims));
   text('received', number.format(stats.received) + ' FLOP received');
   text('inferences', number.format(stats.inferences));
@@ -412,6 +413,7 @@ el('copy-diagnostics').onclick = async () => {
     ...(lastManualCheck ? ['Manual check: ' + lastManualCheck] : []),
     ...(lastInferenceCheck ? ['Inference readiness: ' + lastInferenceCheck] : []),
     ...(balance?.value === undefined ? [] : ['Burner or selected wallet balance: ' + balance.value + ' test FLOP · ' + balance.status]),
+    ...(balance?.issue ? ['Wallet balance check: ' + balance.issue + ' · ' + balance.issueCode] : []),
     ...(live ? ['Current run totals: ' + live.stats.received + ' FLOP claimed · ' + live.stats.inferences +
       ' settled inference sessions · ' + live.stats.spent + ' FLOP spent from burner · ' + (live.stats.gatewaySpent ?? 0) + ' gateway FLOP used'] : []),
     ...(live?.options ? ['Inference settings: ' + routeLabels[live.options.route] + ' · ' +

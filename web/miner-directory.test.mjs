@@ -17,7 +17,7 @@ function published(comments) {
 }
 
 function operatorComment(body, login = 'frederik-maker') {
-  return { body, author: { login }, url: 'https://github.com/flop-labs/network/issues/1884#issuecomment-1', createdAt: new Date().toISOString() };
+  return { body, author: { login }, url: 'https://github.com/flop-labs/network/issues/1884#issuecomment-1', createdAt: '2026-12-01T00:00:00Z' };
 }
 
 test('refresh adds known operator rows and ignores unrelated accounts and endpoints', async () => {
@@ -30,10 +30,12 @@ test('refresh adds known operator rows and ignores unrelated accounts and endpoi
       row({ ...first, endpoint: 'https://example.org' })].join('\n'));
   const fromStranger = operatorComment('The minimum is 0.01 FLOP per turn.\n' + row(second), 'somebody-else');
   const data = published([fromOperator, fromStranger]);
-  assert.deepEqual(parseOperatorListings(data).map(entry => [entry.label, entry.minimum]), [['edge-01', 0.03], ['edge-99', 0.03]]);
+  const parsed = parseOperatorListings(data);
+  assert.deepEqual(parsed.slice(0, 2).map(entry => [entry.label, entry.minimum]), [['edge-01', 0.03], ['edge-99', 0.03]]);
+  assert.equal(parsed[2].minimum, 0.9);
   const fromNetwork = new MinerDirectory(async () => new Response(data));
   await fromNetwork.refresh(true);
-  assert.equal(fromNetwork.entries.length, 2);
+  assert.equal(fromNetwork.entries.length, 69);
   assert.ok(fromNetwork.checkedAt);
   assert.equal(minerCost(fromNetwork.entries[0], 0.02), null);
   assert.equal(minerCost(fromNetwork.entries[0], 0.1), 0.03);
@@ -42,6 +44,22 @@ test('refresh adds known operator rows and ignores unrelated accounts and endpoi
   await offline.refresh();
   assert.equal(offline.entries.length, 69);
   assert.match(offline.issue, /Using the last loaded list/);
+});
+
+test('refresh reads paginated operator listings and uses newer minimums without dropping the bundled list', async () => {
+  const fetched = [];
+  const updates = new MinerDirectory(async url => {
+    fetched.push(url);
+    if (url.includes('timeline_page')) return new Response(published([operatorComment('TensorMesh update. Minimum escrow 1.2 FLOP per turn.')]));
+    return new Response(published([operatorComment('TensorMesh update. Minimum escrow 0.01 FLOP per turn.', 'unrelated')]));
+  });
+  await updates.refresh();
+  assert.equal(fetched.length, 2);
+  assert.ok(updates.checkedAt);
+  assert.equal(updates.entries.length, 69);
+  assert.equal(updates.entries[0].minimum, 1.2);
+  assert.deepEqual(updates.candidateList(0.1), []);
+  assert.equal(updates.candidateList(1.2).length, 40);
 });
 
 async function until(predicate) {
@@ -55,7 +73,7 @@ async function until(predicate) {
 function runnerFixture(t, upstream) {
   const directory = mkdtempSync(join(tmpdir(), 'flop-miner-picker-'));
   const miners = new MinerDirectory(async () => new Response('', { status: 503 }));
-  miners.entries = miners.entries.slice(0, 3);
+  miners.entries = miners.entries.slice(0, 3).map(entry => ({ ...entry, minimum: 0.01 }));
   const runner = new Automation(directory, upstream, undefined, miners);
   runner.createBurner();
   t.after(() => { runner.stop('live'); rmSync(directory, { recursive: true, force: true }); });

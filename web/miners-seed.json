@@ -1,9 +1,9 @@
 {
   "frederik-maker": {
-    "source": "https://github.com/flop-labs/network/issues/1884#issuecomment-7267538606",
-    "reportedAt": "2026-11-30T07:37:09Z",
-    "minimum": 0.01,
-    "terms": "Operator may raise its minimum if the miner runs low on fees.",
+    "source": "https://github.com/flop-labs/network/issues/1884#issuecomment-7275278081",
+    "reportedAt": "2026-11-30T10:12:35Z",
+    "minimum": 0.9,
+    "terms": "Operator minimum can change. Transaction fees are additional.",
     "rows": [
       [
         "5Hmtfq6pvbGLQnjmrcTuQX87anHmXKsS464Y7vAUBBJmhj9y",

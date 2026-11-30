@@ -8,7 +8,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DEPS_PREFIX = 'deps-v1-';
-const required = ['qrcode', '@flop-labs/sdk', '@polkadot/keyring', '@polkadot/util-crypto'];
+const required = ['qrcode', '@flop-labs/sdk', '@polkadot/api', '@polkadot/keyring', '@polkadot/util-crypto'];
 
 function installed(directory) {
   return required.every(name => existsSync(join(directory, name, 'package.json')));

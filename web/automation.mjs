@@ -547,6 +547,11 @@ export class Automation {
       let description = error.path
         ? 'Could not read or save the local runner data (' + error.code + ').'
         : String(error.message).replace(/flop_[A-Za-z0-9_-]{12,512}/g, '[gateway key removed]');
+      if (error.code === 'RUNTIME_INCOMPATIBLE') {
+        const version = /Unsupported runtime spec version (\d+)/i.exec(description)?.[1];
+        description = 'FLOP updated the testnet' + (version ? ' to runtime ' + version : '') +
+          '. Install a FLOP Console update with a compatible SDK to resume signed inference.';
+      }
       if (run.options?.prompt) description = description.replaceAll(run.options.prompt, '[manual prompt omitted]');
       const firstReport = run.issue !== description;
       run.issue = description;
@@ -677,8 +682,11 @@ export class Automation {
       if (run.options.manual) throw new TestnetError('INFERENCE_FUNDS_LOW', 'The finalized burner balance cannot cover the next available session and fees.');
       return false;
     }
+    const minimum = Math.min(...this.miners.entries.flatMap(entry => entry.minimum === null ? [] : [entry.minimum]));
     const message = lastFailure
       ? `No miner was ready. Last check on ${lastFailure}`
+      : Number.isFinite(minimum) && minimum > ceiling
+        ? `The lowest published miner minimum is ${minimum} test FLOP. Your session ceiling is ${ceiling}. Waiting for an eligible miner.`
       : 'No listed miner is available with a published minimum within this session ceiling.';
     run.issue = message;
     this.traceInference(run, 'Waiting for a miner', message, { code: run.issueCode ?? 'MINER_NONE_READY' });

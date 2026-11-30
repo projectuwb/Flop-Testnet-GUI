@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { prepareDependencies } from './launch-windows.mjs';
-import { WalletBalance } from './wallet-balance.mjs';
+import { createBalanceReader, WalletBalance } from './wallet-balance.mjs';
+import { GENESIS } from './testnet.mjs';
 
 test('fresh extracted folders share the dependencies, even after the old folder is deleted', t => {
   const root = mkdtempSync(join(tmpdir(), 'flop-runtime-'));
@@ -20,7 +21,7 @@ test('fresh extracted folders share the dependencies, even after the old folder 
   let installs = 0;
   const installer = folder => {
     installs++;
-    for (const name of ['qrcode', '@flop-labs/sdk', '@polkadot/keyring', '@polkadot/util-crypto']) {
+    for (const name of ['qrcode', '@flop-labs/sdk', '@polkadot/api', '@polkadot/keyring', '@polkadot/util-crypto']) {
       const packageDir = join(folder, 'node_modules', name);
       mkdirSync(packageDir, { recursive: true });
       writeFileSync(join(packageDir, 'package.json'), '{}');
@@ -53,9 +54,31 @@ test('wallet balance avoids repeat reads, displays confirmed zero, and preserves
   assert.equal(service.view('test-account', 1).value, '0');
   pending[1].reject(new Error('RPC unavailable'));
   await Promise.resolve();
-  assert.deepEqual(service.view('test-account', 1), { status: 'stale', value: '0', checkedAt: first.checkedAt });
+  assert.deepEqual(service.view('test-account', 1), { status: 'stale', value: '0', checkedAt: first.checkedAt,
+    issue: 'Could not read finalized account data from the testnet RPC.', issueCode: 'BALANCE_READ_FAILED' });
   assert.equal(service.view('other-account', 1).value, undefined);
   pending[2].resolve('12345000000000000000');
   await Promise.resolve();
   assert.equal(service.view('other-account', 1).value, '12.345');
+});
+
+test('the released SDK admits the current testnet runtime', async () => {
+  const { SUPPORTED_SPEC_VERSIONS } = await import('@flop-labs/sdk');
+  assert.ok(SUPPORTED_SPEC_VERSIONS.includes(1014042));
+});
+
+test('the read-only wallet balance uses the finalized block and verifies the chain', async () => {
+  const readOnlyApi = {
+    genesisHash: { toHex: () => GENESIS },
+    rpc: { chain: { getFinalizedHead: async () => 'finalized-block' } },
+    query: { system: { account: { at: async (head, address) => {
+      assert.equal(head, 'finalized-block');
+      assert.equal(address, 'test-wallet');
+      return { data: { free: 10n ** 18n } };
+    } } } },
+    disconnect: async () => {},
+  };
+  assert.equal(await createBalanceReader(async () => readOnlyApi)('test-wallet'), '1000000000000000000');
+  await assert.rejects(createBalanceReader(async () => ({ ...readOnlyApi, genesisHash: { toHex: () => 'wrong' } }))('test-wallet'),
+    { code: 'BALANCE_GENESIS_MISMATCH' });
 });

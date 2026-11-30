@@ -1,4 +1,4 @@
-import { GENESIS, RPC } from './testnet.mjs';
+import { GENESIS, RPC, requestJson, TestnetError } from './testnet.mjs';
 
 const INTERVAL = 60_000;
 const UNITS = 10n ** 18n;
@@ -15,16 +15,48 @@ function formatBalance(raw) {
   return whole + '.' + fraction;
 }
 
-export function createBalanceReader() {
+async function connectBalanceRpc() {
+  const { ApiPromise, HttpProvider } = await import('@polkadot/api');
+  // Use standard read-only Substrate RPC and chain metadata. FLOP's signing
+  // compatibility gate still applies to every signed inference operation.
+  class BalanceProvider extends HttpProvider {
+    sequence = 0;
+
+    async send(method, params) {
+      const id = ++this.sequence;
+      const { response, data } = await requestJson('Wallet balance RPC', RPC, {
+        body: { jsonrpc: '2.0', id, method, params }, timeout: 10_000,
+      });
+      if (!response.ok) throw new TestnetError('HTTP_' + response.status, 'Wallet balance RPC returned HTTP ' + response.status + '.');
+      if (data.id !== id || !Object.hasOwn(data, 'result')) {
+        throw new TestnetError('BALANCE_RPC_RESPONSE', 'The testnet RPC did not return a usable balance response.');
+      }
+      return data.result;
+    }
+  }
+  const api = new ApiPromise({ provider: new BalanceProvider(RPC), noInitWarn: true, throwOnConnect: true });
+  let timer;
+  try {
+    return await Promise.race([api.isReadyOrError, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new TestnetError('BALANCE_RPC_TIMEOUT', 'Connecting to the wallet balance RPC timed out.')), 20_000);
+    })]);
+  } catch (error) {
+    await api.disconnect().catch(() => {});
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function createBalanceReader(connect = connectBalanceRpc) {
   let client;
-  const connect = async () => {
-    const { FlopClient } = await import('@flop-labs/sdk');
-    return FlopClient.create({ endpoint: RPC, expectedGenesisHash: GENESIS });
-  };
   return async address => {
     const current = client ??= connect();
     try {
-      const { api } = await current;
+      const api = await current;
+      if (api.genesisHash.toHex() !== GENESIS) {
+        throw new TestnetError('BALANCE_GENESIS_MISMATCH', 'The balance RPC belongs to a different chain.');
+      }
       const head = await api.rpc.chain.getFinalizedHead();
       const account = await api.query.system.account.at(head, address);
       return account.data.free.toString();
@@ -54,17 +86,19 @@ export class WalletBalance {
       entry.pending = true;
       void this.refresh(entry);
     }
-    const { value, checkedAt, failed, pending } = entry;
-    return { value, checkedAt, status: pending ? 'checking' : failed ? 'stale' : 'verified' };
+    const { value, checkedAt, issue, issueCode, pending } = entry;
+    return { value, checkedAt, issue, issueCode, status: pending ? 'checking' : issue ? 'stale' : 'verified' };
   }
 
   async refresh(entry) {
     try {
       entry.value = formatBalance(await this.read(entry.address));
       entry.checkedAt = Date.now();
-      entry.failed = false;
-    } catch {
-      entry.failed = true;
+      entry.issue = undefined;
+      entry.issueCode = undefined;
+    } catch (error) {
+      entry.issueCode = error instanceof TestnetError ? error.code : 'BALANCE_READ_FAILED';
+      entry.issue = error instanceof TestnetError ? error.message : 'Could not read finalized account data from the testnet RPC.';
     } finally {
       entry.pending = false;
       entry.next = Date.now() + INTERVAL;

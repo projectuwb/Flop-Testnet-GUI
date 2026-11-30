@@ -32,7 +32,7 @@ The phone reaches the laptop through private Tailscale Serve on port 8443. Closi
 
 If the dashboard shows **Disconnected** on the laptop, open **Open FLOP Console.cmd** and use the new tab. Leave the launcher window running. The awake setting saves while the dashboard is connected and takes effect during an active run.
 
-**Wallet balance** reads the selected wallet’s free test FLOP from a finalized block. It refreshes every minute while the dashboard is open, and after confirmed claims or wallet-funded inference. **Burner FLOP spent** counts finalized inference settlement. Network fees are reflected in the wallet balance. **Gateway FLOP used** tracks manual gateway allowance spend.
+**Wallet balance** reads the selected wallet’s free test FLOP from finalized testnet RPC data independently of the inference SDK’s signing support. It refreshes every minute while the dashboard is open, and after confirmed claims or wallet-funded inference. **Burner FLOP spent** counts finalized inference settlement. Network fees are reflected in the wallet balance. **Gateway FLOP used** tracks manual gateway allowance spend.
 
 The faucet controls claim eligibility and rollover. The app uses FLOP’s [signed testnet claim flow](https://flop.network/llms.txt), [testnet gateway API](https://gateway.testnet.flop.network/openapi.json), and [SDK’s named-miner inference flow](https://docs.flop.network/docs/sdk-references). Developers can run browser-runner tests with `npm --prefix web test`.
 

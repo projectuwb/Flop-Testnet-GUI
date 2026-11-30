@@ -13,6 +13,7 @@ const seed = JSON.parse(readFileSync(new URL('./miners-seed.json', import.meta.u
 const refreshInterval = 60 * 60_000;
 const statusInterval = 10 * 60_000;
 const staleAfter = 24 * 60 * 60_000;
+const tensorMeshTerms = 'Operator minimum can change. Transaction fees are additional.';
 
 function verifiedRows(rows, fields, publisher) {
   return rows.flatMap(([miner, endpoint, model]) => {
@@ -37,7 +38,9 @@ export function parseOperatorListings(html) {
     Object.values(value).forEach(visit);
   }
   for (const [, json] of documents) visit(JSON.parse(json));
-  const miners = new Map();
+  const miners = new Map(Object.entries(seed).flatMap(([login, { rows, ...fields }]) =>
+    verifiedRows(rows, { ...fields, reportedOnline: true }, publishers.get(login)).map(entry => [entry.miner, entry])));
+  let recognized = false;
   comments.sort((a, b) => Date.parse(a.lastEditedAt ?? a.createdAt) - Date.parse(b.lastEditedAt ?? b.createdAt));
   for (const comment of comments) {
     const rows = comment.body.split('\n').filter(line => line.startsWith('|')).flatMap(line => {
@@ -47,15 +50,29 @@ export function parseOperatorListings(html) {
       const model = fields.find(cell => /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(cell));
       return miner && endpoint && model ? [[miner, endpoint, model]] : [];
     });
-    const reported = comment.body.match(/(?:the )?minimum is (?:now )?(\d+(?:\.\d+)?)\s+FLOP per turn/i);
+    const reported = comment.body.match(/\bminimum(?: escrow)?\s+(?:is\s+)?(?:now\s+)?(\d+(?:\.\d+)?)\s+FLOP per turn/i);
     const minimum = reported && flopMicros(reported[1]) > 0 ? Number(reported[1]) : null;
     const reportedAt = comment.lastEditedAt ?? comment.createdAt;
+    if (!Number.isFinite(Date.parse(reportedAt))) continue;
     const login = comment.author.login;
-    const terms = /goes back to 3\.5 FLOP|protocol floor/i.test(comment.body) ? seed[login]?.terms : null;
-    for (const entry of verifiedRows(rows, { source: comment.url, reportedAt, minimum, terms,
-      reportedOnline: /open for direct/i.test(comment.body) }, publishers.get(login))) miners.set(entry.miner, entry);
+    const operator = publishers.get(login);
+    const terms = login === 'frederik-maker' ? tensorMeshTerms : seed[login]?.terms;
+    const entries = verifiedRows(rows, { source: comment.url, reportedAt, terms, minimum,
+      reportedOnline: /open for direct/i.test(comment.body) }, operator);
+    for (const entry of entries) {
+      const prior = miners.get(entry.miner);
+      if (!prior || Date.parse(prior.reportedAt) <= Date.parse(reportedAt)) miners.set(entry.miner, entry);
+    }
+    recognized ||= entries.length > 0;
+    if (!entries.length && minimum !== null && login === 'frederik-maker' && /tensormesh/i.test(comment.body)) {
+      for (const [address, entry] of miners) {
+        if (entry.operator !== operator.name || Date.parse(entry.reportedAt) > Date.parse(reportedAt)) continue;
+        miners.set(address, { ...entry, minimum, terms, source: comment.url, reportedAt });
+        recognized = true;
+      }
+    }
   }
-  return [...miners.values()];
+  return recognized ? [...miners.values()] : [];
 }
 
 export function minerCost(entry, ceiling) {
@@ -100,9 +117,13 @@ export class MinerDirectory {
 
   async load() {
     try {
-      const response = await this.fetcher(listings, { redirect: 'error', signal: AbortSignal.timeout(9000) });
-      if (!response.ok) throw new Error('HTTP ' + response.status);
-      const entries = parseOperatorListings(await response.text());
+      const pages = await Promise.allSettled([listings, listings + '?timeline_page=1'].map(async url => {
+        const response = await this.fetcher(url, { redirect: 'error', signal: AbortSignal.timeout(9000) });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.text();
+      }));
+      if (pages.every(page => page.status === 'rejected')) throw pages[0].reason;
+      const entries = parseOperatorListings(pages.flatMap(page => page.status === 'fulfilled' ? [page.value] : []).join('\n'));
       if (!entries.length) throw new Error('No recognized operator listings were returned');
       this.entries = entries;
       this.checkedAt = Date.now();
