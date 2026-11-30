@@ -346,6 +346,12 @@ function render() {
   text('wallet-balance-status', balance.status === 'checking' && balance.checkedAt
     ? 'Refreshing · last verified ' + time.format(balance.checkedAt) : balanceDetail[balance.status]);
   el('wallet-balance-status').title = balance.issue ?? '';
+  const vouchers = snapshot.voucherBalance;
+  text('voucher-balance', vouchers?.value ?? '—');
+  text('voucher-balance-status', !vouchers || vouchers.status === 'unselected' ? 'Select a wallet'
+    : vouchers.issue ? vouchers.checkedAt ? 'Last verified ' + time.format(vouchers.checkedAt) : 'Voucher balance unavailable · retrying'
+    : vouchers.checkedAt ? 'Wallet total · verified ' + time.format(vouchers.checkedAt) : 'Checking finalized voucher balance…');
+  el('voucher-balance-status').title = vouchers?.issue ?? '';
   text('claims', number.format(stats.claims));
   text('received', number.format(stats.received) + ' FLOP received');
   text('inferences', number.format(stats.inferences));
@@ -401,6 +407,7 @@ el('copy-diagnostics').onclick = async () => {
   const { runtime, live } = snapshot ?? {};
   const workflow = live?.latestInference;
   const balance = snapshot?.walletBalance;
+  const vouchers = snapshot?.voucherBalance;
   const network = snapshot?.testnetRuntime;
   const report = [
     'FLOP Console · Testnet diagnostics',
@@ -425,6 +432,9 @@ el('copy-diagnostics').onclick = async () => {
     ...(lastInferenceCheck ? ['Inference readiness: ' + lastInferenceCheck] : []),
     ...(balance?.value === undefined ? [] : ['Burner or selected wallet balance: ' + balance.value + ' test FLOP · ' + balance.status]),
     ...(balance?.issue ? ['Wallet balance check: ' + balance.issue + ' · ' + balance.issueCode] : []),
+    ...(vouchers?.value === undefined ? [] : ['Testnet agent vouchers: ' + vouchers.value + ' · atomic units ' + vouchers.raw +
+      (vouchers.cutoff ? ' · activation block ' + vouchers.cutoff : '') + ' · ' + vouchers.status]),
+    ...(vouchers?.issue ? ['Voucher balance check: ' + vouchers.issue + ' · ' + vouchers.issueCode] : []),
     ...(live ? ['Current run totals: ' + live.stats.received + ' FLOP claimed · ' + live.stats.inferences +
       ' settled inference sessions · ' + live.stats.spent + ' FLOP spent from burner · ' + (live.stats.gatewaySpent ?? 0) + ' gateway FLOP used'] : []),
     ...(live?.options ? ['Inference settings: ' + routeLabels[live.options.route] + ' · ' +

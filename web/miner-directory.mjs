@@ -8,7 +8,9 @@ const listings = 'https://github.com/flop-labs/network/issues/1884';
 const publishers = new Map([
   ['frederik-maker', { name: 'TensorMesh', host: /^edge-\d{2,3}\.f\.tensormesh\.app$/ }],
   ['joachimber', { name: 'FLOP Mesh', host: /^m\d{2,3}\.flopmesh\.com$/ }],
+  ['AMCONSEIL', { name: 'Collectif FLOP', host: /^antju2?\.5-am\.fr$/ }],
 ]);
+const tensorMeshFeed = 'https://flop.tensormesh.app/api/miners';
 const seed = JSON.parse(readFileSync(new URL('./miners-seed.json', import.meta.url), 'utf8'));
 const refreshInterval = 60 * 60_000;
 const statusInterval = 10 * 60_000;
@@ -16,12 +18,12 @@ const staleAfter = 24 * 60 * 60_000;
 const tensorMeshTerms = 'Operator minimum can change. Transaction fees are additional.';
 
 function verifiedRows(rows, fields, publisher) {
-  return rows.flatMap(([miner, endpoint, model]) => {
+  return rows.flatMap(([miner, endpoint, model, minimum]) => {
     try {
       const settings = inferenceSettings({ miner, endpoint, model });
       const url = new URL(settings.endpoint);
       if (!publisher.host.test(url.hostname) || url.port || url.pathname !== '/') return [];
-      return [{ ...settings, ...fields, operator: publisher.name, label: url.hostname.split('.')[0] }];
+      return [{ ...settings, ...fields, minimum: minimum ?? fields.minimum, operator: publisher.name, label: url.hostname.split('.')[0] }];
     } catch {
       return [];
     }
@@ -50,15 +52,24 @@ export function parseOperatorListings(html) {
       const model = fields.find(cell => /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(cell));
       return miner && endpoint && model ? [[miner, endpoint, model]] : [];
     });
-    const reported = comment.body.match(/\bminimum(?: escrow)?\s+(?:is\s+)?(?:now\s+)?(\d+(?:\.\d+)?)\s+FLOP per turn/i);
+    const reported = comment.body.match(/\bminimum(?: escrow)?\s+(?:is\s+)?(?:now\s+)?(\d+(?:\.\d+)?)\s+FLOP per (?:turn|session)/i);
     const minimum = reported && flopMicros(reported[1]) > 0 ? Number(reported[1]) : null;
     const reportedAt = comment.lastEditedAt ?? comment.createdAt;
     if (!Number.isFinite(Date.parse(reportedAt))) continue;
     const login = comment.author.login;
     const operator = publishers.get(login);
+    if (login === 'AMCONSEIL') {
+      for (const listing of comment.body.split(/^\d+\. /m).slice(1)) {
+        const model = /\b(qwen\/[a-z0-9.-]+)\b/i.exec(listing)?.[1];
+        const miner = /Account:\s*`([1-9A-HJ-NP-Za-km-z]{46,50})`/i.exec(listing)?.[1];
+        const endpoint = /Endpoint:\s*`(https:\/\/[^`]+)`/i.exec(listing)?.[1];
+        const price = /Min escrow:\s*\*\*`(\d+(?:\.\d+)?)\s+FLOP`/i.exec(listing)?.[1];
+        if (model && miner && endpoint) rows.push([miner, endpoint, model, flopMicros(price) > 0 ? Number(price) : null]);
+      }
+    }
     const terms = login === 'frederik-maker' ? tensorMeshTerms : seed[login]?.terms;
     const entries = verifiedRows(rows, { source: comment.url, reportedAt, terms, minimum,
-      reportedOnline: /open for direct/i.test(comment.body) }, operator);
+      reportedOnline: /open for direct|Testnet miners live/i.test(comment.body) }, operator);
     for (const entry of entries) {
       const prior = miners.get(entry.miner);
       if (!prior || Date.parse(prior.reportedAt) <= Date.parse(reportedAt)) miners.set(entry.miner, entry);
@@ -125,11 +136,27 @@ export class MinerDirectory {
       if (pages.every(page => page.status === 'rejected')) throw pages[0].reason;
       const entries = parseOperatorListings(pages.flatMap(page => page.status === 'fulfilled' ? [page.value] : []).join('\n'));
       if (!entries.length) throw new Error('No recognized operator listings were returned');
-      this.entries = entries;
+      this.entries = await this.refreshModels(entries);
       this.checkedAt = Date.now();
       this.issue = null;
     } catch (error) {
       this.issue = 'Miner refresh unavailable. Using the last loaded list. ' + error.message;
+    }
+  }
+
+  async refreshModels(entries) {
+    try {
+      const { response, data } = await requestJson('TensorMesh miner directory', tensorMeshFeed, { fetcher: this.fetcher, timeout: 5000 });
+      if (!response.ok || !Array.isArray(data.data)) return entries;
+      const models = new Map(data.data.map(entry => [entry.miner, entry]));
+      return entries.map(entry => {
+        const current = models.get(entry.miner);
+        if (entry.operator !== 'TensorMesh' || current?.endpoint?.replace?.(/\/$/, '') !== entry.endpoint.replace(/\/$/, '') ||
+            typeof current.model !== 'string' || !/^qwen\/[a-z0-9_.-]{1,70}$/i.test(current.model)) return entry;
+        return { ...entry, model: current.model, modelCheckedAt: Date.now() };
+      });
+    } catch {
+      return entries;
     }
   }
 

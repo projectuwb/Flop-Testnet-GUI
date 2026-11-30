@@ -753,15 +753,34 @@ export class Automation {
     let result;
     let detail = 'Waiting for the original channel’s finalized settlement or refund.';
     try {
-      result = await this.upstream.readMinerSettlement(pending.intent);
+      result = await this.upstream.readMinerSettlement(pending.intent, {
+        active: () => run.active,
+        readKey: () => this.readBurner(),
+        recovery: pending.recovery,
+        nextBlock: pending.nextBlock,
+        saveRecovery: recovery => {
+          pending.recovery = recovery;
+          pending.nextBlock = recovery.birth;
+          this.save();
+          const message = recovery.rejected ? 'The recovery call failed in a finalized block.' : 'Recovery transaction prepared for the original channel.';
+          this.report('receipt', recovery.rejected ? 'waiting' : 'working', message);
+          this.traceInference(run, 'Recovering escrow', message, { tx: recovery.tx });
+        },
+      });
     } catch (error) {
       detail += ' ' + error.message;
     }
-    if (!result) {
+    if (!result || result.waiting) {
+      detail = result?.detail ?? detail;
+      if (result?.nextBlock && pending.nextBlock !== result.nextBlock) {
+        pending.nextBlock = result.nextBlock;
+        this.save();
+      }
       run.issue = detail;
+      this.report('inference', 'waiting', pending.verified ? 'Verified output saved.' : 'The original session has no verified output.');
       this.traceInference(run, 'Checking settlement', detail, { channel: pending.intent.channelId, miner: pending.intent.miner });
       this.report('receipt', 'waiting', detail);
-      this.schedule('inference', RETRY_PENDING);
+      this.schedule('inference', result?.checkingHistory ? 5_000 : RETRY_PENDING);
       return;
     }
     const entry = this.miners.entries.find(miner => miner.miner === pending.intent.miner);
@@ -772,7 +791,7 @@ export class Automation {
       run.minerRefunds++;
       if (entry) this.miners.failed(entry);
       if (claim.preferredMiner === miner.miner) delete claim.preferredMiner;
-      const message = 'Testnet confirmed the original channel’s escrow refund.';
+      const message = 'Testnet confirmed the original channel’s escrow refund. Network transaction fees still apply.';
       this.report('receipt', 'done', message);
       this.traceInference(run, 'Refunded', message, { tx: result.tx });
       this.record('live', 'info', message, undefined, result.tx);
@@ -994,9 +1013,9 @@ export class Automation {
       checkEndpoint: miner.operator ? this.upstream.checkPublicMinerHost : undefined,
       onReachable: miner.operator ? () => this.miners.reachable(miner) : undefined,
       active: () => run.active,
-      prepare: async intent => {
+      prepare: async (intent, block) => {
         if (!run.active) throw new Error('The runner stopped before escrow was submitted.');
-        claim.inference = { intent };
+        claim.inference = { intent, nextBlock: block };
         const escrow = intent.escrow == null ? cost : Number(intent.escrow) / 1e18;
         claim.grantRemaining = Math.max(0, (claim.grantRemaining ?? 0) - escrow);
         run.reservedMicros += Math.ceil(escrow * MICROS_PER_FLOP);

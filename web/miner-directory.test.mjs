@@ -22,7 +22,7 @@ function operatorComment(body, login = 'frederik-maker') {
 
 test('refresh adds known operator rows and ignores unrelated accounts and endpoints', async () => {
   const directory = new MinerDirectory();
-  assert.equal(directory.entries.length, 69);
+  assert.equal(directory.entries.length, 71);
   const [first, second] = directory.entries;
   const row = entry => `| \`${entry.miner}\` | \`${entry.endpoint}\` | ${entry.model} |`;
   const fromOperator = operatorComment('Open for direct sessions. The minimum is now 0.03 FLOP per turn.\n' +
@@ -35,14 +35,14 @@ test('refresh adds known operator rows and ignores unrelated accounts and endpoi
   assert.equal(parsed[2].minimum, 0.9);
   const fromNetwork = new MinerDirectory(async () => new Response(data));
   await fromNetwork.refresh(true);
-  assert.equal(fromNetwork.entries.length, 69);
+  assert.equal(fromNetwork.entries.length, 71);
   assert.ok(fromNetwork.checkedAt);
   assert.equal(minerCost(fromNetwork.entries[0], 0.02), null);
   assert.equal(minerCost(fromNetwork.entries[0], 0.1), 0.1);
   assert.equal(minerCost({ minimum: null }, 0.1), null);
   const offline = new MinerDirectory(async () => new Response('', { status: 503 }));
   await offline.refresh();
-  assert.equal(offline.entries.length, 69);
+  assert.equal(offline.entries.length, 71);
   assert.match(offline.issue, /Using the last loaded list/);
 });
 
@@ -54,12 +54,12 @@ test('refresh reads paginated operator listings and uses newer minimums without 
     return new Response(published([operatorComment('TensorMesh update. Minimum escrow 0.01 FLOP per turn.', 'unrelated')]));
   });
   await updates.refresh();
-  assert.equal(fetched.length, 2);
+  assert.equal(fetched.length, 3);
   assert.ok(updates.checkedAt);
-  assert.equal(updates.entries.length, 69);
+  assert.equal(updates.entries.length, 71);
   assert.equal(updates.entries[0].minimum, 1.2);
   assert.deepEqual(updates.candidateList(0.1), []);
-  assert.equal(updates.candidateList(1.2).length, 40);
+  assert.equal(updates.candidateList(1.2).length, 41);
 });
 
 async function until(predicate) {

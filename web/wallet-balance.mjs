@@ -3,7 +3,7 @@ import { GENESIS, RPC, requestJson, TestnetError } from './testnet.mjs';
 const INTERVAL = 60_000;
 const UNITS = 10n ** 18n;
 
-function formatBalance(raw) {
+export function formatBalance(raw) {
   const units = BigInt(raw);
   if (units < 0n) throw new Error('Invalid finalized account balance.');
   const whole = units / UNITS;
@@ -48,7 +48,7 @@ async function connectBalanceRpc() {
   }
 }
 
-export function createBalanceReader(connect = connectBalanceRpc) {
+export function createFinalizedReader(read, connect = connectBalanceRpc) {
   let client;
   return async address => {
     const current = client ??= connect();
@@ -58,8 +58,7 @@ export function createBalanceReader(connect = connectBalanceRpc) {
         throw new TestnetError('BALANCE_GENESIS_MISMATCH', 'The balance RPC belongs to a different chain.');
       }
       const head = await api.rpc.chain.getFinalizedHead();
-      const account = await api.query.system.account.at(head, address);
-      return account.data.free.toString();
+      return await read(api, head, address);
     } catch (error) {
       if (client === current) {
         client = null;
@@ -70,16 +69,24 @@ export function createBalanceReader(connect = connectBalanceRpc) {
   };
 }
 
+export function createBalanceReader(connect) {
+  return createFinalizedReader(async (api, head, address) => {
+    const account = await api.query.system.account.at(head, address);
+    return account.data.free.toString();
+  }, connect);
+}
+
 export class WalletBalance {
-  constructor(read = createBalanceReader()) {
+  constructor(read = createBalanceReader(), format = formatBalance) {
     this.read = read;
+    this.format = format;
   }
 
   view(address, revision) {
     if (!address) return { status: 'unselected' };
     if (address !== this.entry?.address || revision !== this.entry.revision) {
       const last = this.entry?.address === address ? this.entry : {};
-      this.entry = { address, revision, value: last.value, checkedAt: last.checkedAt, next: 0 };
+      this.entry = { address, revision, value: last.value, metadata: last.metadata, checkedAt: last.checkedAt, next: 0 };
     }
     const entry = this.entry;
     if (!entry.pending && Date.now() >= entry.next) {
@@ -87,12 +94,14 @@ export class WalletBalance {
       void this.refresh(entry);
     }
     const { value, checkedAt, issue, issueCode, pending } = entry;
-    return { value, checkedAt, issue, issueCode, status: pending ? 'checking' : issue ? 'stale' : 'verified' };
+    return { ...entry.metadata, value, checkedAt, issue, issueCode, status: pending ? 'checking' : issue ? 'stale' : 'verified' };
   }
 
   async refresh(entry) {
     try {
-      entry.value = formatBalance(await this.read(entry.address));
+      const result = await this.read(entry.address);
+      entry.value = this.format(result);
+      entry.metadata = typeof result === 'object' ? result : undefined;
       entry.checkedAt = Date.now();
       entry.issue = undefined;
       entry.issueCode = undefined;

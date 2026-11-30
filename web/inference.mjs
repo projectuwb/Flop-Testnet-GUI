@@ -55,14 +55,23 @@ export async function estimateWalletEscrow(api, finalized, signer, settings, fre
   return { escrow, recoveryFee };
 }
 
-export async function runInference(settings, key, options) {
-  const [{ FlopClient, runDirectSession, computeChannel, getDirectSessionDiagnostics }, { Keyring }, { cryptoWaitReady }] = await Promise.all([
-    import('@flop-labs/sdk'), import('@polkadot/keyring'), import('@polkadot/util-crypto'),
+export async function loadBurnerSigner(key) {
+  const [{ Keyring }, { cryptoWaitReady }] = await Promise.all([
+    import('@polkadot/keyring'), import('@polkadot/util-crypto'),
   ]);
   await cryptoWaitReady();
   const seed = Buffer.from(createPrivateKey(key).export({ format: 'jwk' }).d, 'base64url');
-  const signer = new Keyring({ type: 'ed25519', ss58Format: 42 }).addFromSeed(seed);
-  seed.fill(0);
+  try {
+    return new Keyring({ type: 'ed25519', ss58Format: 42 }).addFromSeed(seed);
+  } finally {
+    seed.fill(0);
+  }
+}
+
+export async function runInference(settings, key, options) {
+  const [{ FlopClient, runDirectSession, computeChannel, getDirectSessionDiagnostics }, signer] = await Promise.all([
+    import('@flop-labs/sdk'), loadBurnerSigner(key),
+  ]);
   if (accountBytes(signer.address).equals(accountBytes(settings.miner))) {
     throw new Error('Choose a miner account independent of the laptop wallet.');
   }
@@ -107,7 +116,7 @@ export async function runInference(settings, key, options) {
         if (free < escrow + reserve + recoveryFee + BigInt(fee.partialFee.toString())) {
           throw new TestnetError('INFERENCE_FUNDS_LOW', 'Finalized balance cannot cover the requested escrow and estimated opening fee.');
         }
-        await options.prepare(intent);
+        await options.prepare(intent, (await client.api.rpc.chain.getHeader(head)).number.toNumber());
       },
       onVerified: (receipt, settlement) => options.verify(receipt, settlement, computeChannel.renderDirectChat(receipt, chat).content),
     });
@@ -115,10 +124,11 @@ export async function runInference(settings, key, options) {
     if (typeof settlement.minerPaid !== 'bigint' || typeof settlement.burned !== 'bigint') {
       throw new Error('Settlement is posted but has not finalized. Review the channel before spending again.');
     }
-    const spent = settlement.minerPaid + settlement.burned;
-    if (spent < 0n || spent > escrow || !/^0x[0-9a-f]{64}$/i.test(result.settleTx)) {
+    const payouts = settlement.minerPaid + settlement.burned;
+    if (settlement.minerPaid < 0n || settlement.burned < 0n || payouts > escrow || !/^0x[0-9a-f]{64}$/i.test(result.settleTx)) {
       throw new Error('The SDK returned an unexpected settlement. Review the channel before spending again.');
     }
+    const spent = settlement.cooperative ? escrow : payouts;
     return { spent: Number(spent) / Number(FLOP), minerPaid: Number(settlement.minerPaid) / Number(FLOP),
       channel: '0x' + Buffer.from(result.channelId).toString('hex'), tx: result.settleTx, output: result.reply };
   } catch (error) {

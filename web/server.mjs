@@ -11,6 +11,7 @@ import { Automation } from './automation.mjs';
 import { BACKUP_MAX_BYTES } from './wallet-backup.mjs';
 import { WindowsAwake } from './windows-awake.mjs';
 import { WalletBalance } from './wallet-balance.mjs';
+import { createVoucherReader, formatVoucherBalance } from './voucher-balance.mjs';
 import { TestnetRuntime } from './testnet-runtime.mjs';
 
 const exec = promisify(execFile);
@@ -69,6 +70,7 @@ export function createDashboard({
   directory = join(homedir(), '.flop-dashboard'),
   port = 8765, automation = new Automation(directory),
   mobileOrigin = null, awake = new WindowsAwake(), walletBalance = new WalletBalance(),
+  voucherBalance = new WalletBalance(createVoucherReader(), formatVoucherBalance),
   testnetRuntime = new TestnetRuntime(),
 } = {}) {
   automation.testnetRuntime = testnetRuntime;
@@ -177,6 +179,7 @@ export function createDashboard({
         runtime: { node: process.versions.node, platform: process.platform },
         testnetRuntime: testnetRuntime.state,
         walletBalance: walletBalance.view(automation.address, automation.balanceRevision),
+        voucherBalance: voucherBalance.view(automation.address, automation.balanceRevision),
         power: { supported: awake.supported, enabled: automation.keepAwake, status: awake.status, changedAt: powerChangedAt },
         live: automation.view('live'),
       });

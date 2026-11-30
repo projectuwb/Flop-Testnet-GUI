@@ -34,6 +34,10 @@ If the dashboard shows **Disconnected** on the laptop, open **Open FLOP Console.
 
 **Wallet balance** reads the selected wallet’s free test FLOP from finalized testnet RPC data independently of the inference SDK’s signing support. It refreshes every minute while the dashboard is open, and after confirmed claims or wallet-funded inference. **Burner FLOP spent** counts finalized inference settlement. Network fees are reflected in the wallet balance. **Gateway FLOP used** tracks manual gateway allowance spend.
 
+**Testnet agent vouchers** shows the selected wallet’s finalized agent voucher balance across runs. Console reads the active Testnet instrument from the chain’s campaign configuration and queries that asset balance directly. The activation block appears in copied diagnostics. Claims and escrow locks alone do not mint agent vouchers.
+
+The inference runner checks a saved channel directly on Testnet. After finality passes the applicable deadline, it can expire an unacknowledged open, time out an acknowledged session, or finalize a posted settlement. A signed recovery attempt is saved before submission. Automatic miner selection resumes after a verified terminal event. Transaction fees can still apply after a refund.
+
 Console checks the finalized Testnet runtime at launch and every 24 hours while the launcher is running. The SDK also verifies runtime compatibility when opening a signed session. If FLOP upgrades to an unsupported version, inference shows **Runtime update required** and waits. Installing a Console release with a compatible SDK updates signing support. **Console → Copy diagnostics** includes the runtime check and both workflows.
 
 The faucet controls claim eligibility and rollover. The app uses FLOP’s [signed testnet claim flow](https://flop.network/llms.txt), [testnet gateway API](https://gateway.testnet.flop.network/openapi.json), and [SDK’s named-miner inference flow](https://docs.flop.network/docs/sdk-references). Developers can run browser-runner tests with `npm --prefix web test`.

@@ -359,5 +359,25 @@
         "qwen/qwen3-8b"
       ]
     ]
+  },
+  "AMCONSEIL": {
+    "source": "https://github.com/flop-labs/network/issues/1884#issuecomment-7288279430",
+    "reportedAt": "2026-11-30T18:43:48Z",
+    "minimum": null,
+    "terms": "Operator minimum can change with network fees.",
+    "rows": [
+      [
+        "5E7UL5m78rSv2wkbijywrbCL94sE1NswpVCTtYT4dRZZtEA5",
+        "https://antju2.5-am.fr",
+        "qwen/qwen3-14b",
+        0.85
+      ],
+      [
+        "5Hb9YKuWTejdAXrtzP1a91me3AzmNFmWQ1q5k6PdGn1chTNf",
+        "https://antju.5-am.fr",
+        "qwen/qwen3-4b",
+        3.5
+      ]
+    ]
   }
 }
