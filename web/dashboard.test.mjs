@@ -101,6 +101,33 @@ test('uncertain wallet-funded inference records the channel and blocks repeat sp
   assert.throws(() => runner.start('live', { infer: true }), /needs reconciliation/);
 });
 
+test('a manual direct request shows verified output before counting the wallet settlement', async t => {
+  let settle;
+  const { runner } = fixture(t, {
+    preflight: async () => assert.fail('Manual inference must skip the faucet'),
+    runInference: async (_, _key, { cost, prompt, prepare, verify }) => {
+      assert.equal(cost, 0.1);
+      assert.equal(prompt, 'What is a checksum?');
+      await prepare({ channelId: TX });
+      await verify({}, {}, 'A short verified reply.');
+      await new Promise(resolve => { settle = resolve; });
+      return { spent: 0.05, tx: TX, output: 'A short verified reply.' };
+    },
+  });
+  runner.createBurner();
+  runner.configureInference({ miner: burnerAddress(makeKey()), endpoint: 'https://example.org', model: 'mining/model' });
+  runner.manualInference({ route: 'direct', cost: '0.1', prompt: 'What is a checksum?' });
+  await until(() => settle);
+  assert.equal(runner.view('live').latestInference.output, 'A short verified reply.');
+  assert.equal(runner.view('live').latestInference.phase, 'Checking settlement');
+  assert.equal(runner.view('live').total.inferences, 0);
+  settle();
+  await until(() => runner.view('live').status === 'Completed');
+  assert.equal(runner.view('live').latestInference.phase, 'Settled');
+  assert.equal(runner.view('live').latestInference.tx, TX);
+  assert.equal(runner.view('live').total.spent, 0.05);
+});
+
 test('a phone link pairs once, controls the runner, and cannot access laptop settings', async t => {
   const { runner } = fixture(t, { preflight: async () => ({ grant: 10 }) });
   runner.wallet(burnerAddress(makeKey()));
@@ -400,7 +427,7 @@ test('gateway keeps the original request across restart and accounts for settlem
   };
   const { runner, directory } = fixture(t, upstream, gateway);
   runner.createBurner();
-  runner.start('live', { infer: true, cap: 1 });
+  runner.start('live', { infer: true, cap: 1, cost: 1 });
   await until(() => runner.view('live').status === 'Checking gateway receipt' && runner.view('live').due);
   assert.equal(runner.view('live').total.inferences, 0);
   assert.doesNotMatch(JSON.stringify(runner.view('live')), /flop_fixture_test_gateway_key/);
@@ -408,7 +435,7 @@ test('gateway keeps the original request across restart and accounts for settlem
   terminal = true;
   const reopened = new Automation(directory, upstream, gateway);
   t.after(() => reopened.stop('live'));
-  reopened.start('live', { infer: true, cap: 1 });
+  reopened.resumeGatewayReceipt();
   await until(() => reopened.view('live').total.inferences);
   assert.equal(submissions, 1);
   assert.equal(new Set(ids).size, 1);
@@ -417,4 +444,39 @@ test('gateway keeps the original request across restart and accounts for settlem
   assert.equal(reopened.claim.grantRemaining, 10);
   await reopened.step('live');
   assert.equal(reopened.view('live').status, 'Completed');
+});
+
+test('manual gateway inference runs once, skips the faucet and retains the output beside the receipt', async t => {
+  const credential = { key: 'flop_fixture_test_gateway_key', model: 'qwen/qwen3-8b' };
+  const submissions = [];
+  const gateway = {
+    discover: async () => ({ enrollment: true }),
+    models: async () => [{ id: credential.model, name: 'Qwen3 8B' }],
+    enroll: async () => credential,
+    inspect: async (_, cost) => assert.equal(cost, 0.1),
+    submit: async (_, request) => { submissions.push(request); return 'A checksum identifies a file.'; },
+    receipt: async (_, { id }) => {
+      assert.equal(id, submissions[0].id);
+      return { stage: 'settled', completed: true, spent: 0.025 };
+    },
+  };
+  const upstream = { preflight: async () => assert.fail('Manual inference must skip the faucet') };
+  const { runner } = fixture(t, upstream, gateway);
+  runner.createBurner();
+  runner.claim.grantConfirmedAt = Date.now();
+  runner.claim.grantRemaining = 1;
+  assert.equal((await runner.gatewayCatalog()).models[0].id, credential.model);
+  assert.throws(() => runner.manualInference({ route: 'gateway', cost: '0.0000001', prompt: 'Check rounding' }));
+  runner.manualInference({ route: 'gateway', cost: '0.1', prompt: 'What is a checksum?' });
+  await until(() => runner.view('live').status === 'Completed');
+  const state = runner.view('live');
+  assert.equal(submissions.length, 1);
+  assert.equal(submissions[0].prompt, 'What is a checksum?');
+  assert.doesNotMatch(JSON.stringify(state), /What is a checksum\?|flop_fixture_test_gateway_key/);
+  assert.equal(state.latestInference.output, 'A checksum identifies a file.');
+  assert.equal(state.latestInference.phase, 'Settled');
+  assert.equal(state.latestInference.mode, 'Manual');
+  assert.equal(state.total.gatewaySpent, 0.025);
+  assert.equal(state.total.spent, 0);
+  assert.equal(runner.claim.grantRemaining, 1);
 });

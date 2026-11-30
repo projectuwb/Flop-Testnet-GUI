@@ -1,6 +1,7 @@
 import { createPrivateKey } from 'node:crypto';
 import { isIP } from 'node:net';
-import { accountBytes, GENESIS, RPC } from './testnet.mjs';
+import { accountBytes, GENESIS, RPC, TestnetError } from './testnet.mjs';
+import { flopRaw } from './inference-budget.mjs';
 
 const FLOP = 10n ** 18n;
 const prompts = [
@@ -40,7 +41,7 @@ export async function probeMiner(settings) {
 }
 
 export async function runInference(settings, key, options) {
-  const [{ FlopClient, runDirectSession }, { Keyring }, { cryptoWaitReady }] = await Promise.all([
+  const [{ FlopClient, runDirectSession, computeChannel, getDirectSessionDiagnostics }, { Keyring }, { cryptoWaitReady }] = await Promise.all([
     import('@flop-labs/sdk'), import('@polkadot/keyring'), import('@polkadot/util-crypto'),
   ]);
   await cryptoWaitReady();
@@ -59,16 +60,20 @@ export async function runInference(settings, key, options) {
     const head = await client.api.rpc.chain.getFinalizedHead();
     const finalized = await client.api.at(head);
     const balance = await finalized.query.system.account(signer.address);
-    const escrow = BigInt(options.cost) * FLOP;
+    const escrow = flopRaw(options.cost);
     if (BigInt(balance.data.free.toString()) <= escrow) {
       throw new Error('Finalized balance cannot cover the requested escrow and fees.');
     }
     if (!options.active()) return null;
+    const chat = {
+      version: 'flop.chat-turn.v2', model: settings.model, max_tokens: 128,
+      messages: [{ role: 'user', content: options.prompt ?? prompts[options.index % prompts.length] }],
+    };
     const result = await runDirectSession({
-      ...settings, api: client.api, signer, maxFlop: escrow, maxTokens: 128,
-      maxDurationSeconds: 600, via: 'force', prompt: prompts[options.index % prompts.length],
+      ...settings, api: client.api, signer, maxFlop: escrow, chat,
+      maxDurationSeconds: 1200, via: 'force',
       onPrepared: options.prepare,
-      onVerified: options.verify,
+      onVerified: (receipt, settlement) => options.verify(receipt, settlement, computeChannel.renderDirectChat(receipt, chat).content),
     });
     const { settlement } = result;
     if (typeof settlement.minerPaid !== 'bigint' || typeof settlement.burned !== 'bigint') {
@@ -78,7 +83,16 @@ export async function runInference(settings, key, options) {
     if (spent < 0n || spent > escrow || !/^0x[0-9a-f]{64}$/i.test(result.settleTx)) {
       throw new Error('The SDK returned an unexpected settlement. Review the channel before spending again.');
     }
-    return { spent: Number(spent) / Number(FLOP), tx: result.settleTx };
+    return { spent: Number(spent) / Number(FLOP), tx: result.settleTx, output: result.reply };
+  } catch (error) {
+    const diagnostics = getDirectSessionDiagnostics(error);
+    if (!diagnostics) throw error;
+    const { failure, recovery } = diagnostics;
+    const refunded = recovery.outcome === 'confirmed' && ['FORCE_OPEN_EXPIRED', 'TIMED_OUT_REFUNDED'].includes(recovery.code);
+    const detail = `Direct miner ${failure.stage} failed (${failure.code}). ` + (refunded
+      ? 'Testnet confirmed the escrow refund. Transaction fees may still apply.'
+      : `Recovery ${recovery.stage} reported ${recovery.outcome} (${recovery.code}). Review the saved channel before spending again.`);
+    throw Object.assign(new TestnetError(failure.code, detail), { refunded });
   } finally {
     await client.disconnect();
   }

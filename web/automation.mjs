@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { inferenceSettings, probeMiner, runInference } from './inference.mjs';
 import { createGateway, gatewayCredential } from './gateway.mjs';
 import { readFinalizedGrant } from './claim-proof.mjs';
+import { flopMicros, MICROS_PER_FLOP } from './inference-budget.mjs';
 import { decryptBackup, encryptBackup } from './wallet-backup.mjs';
 import {
   accountBytes, burnerAddress, challenge, preflight, signClaim, submitClaim,
@@ -309,13 +310,51 @@ export class Automation {
     };
   }
 
+  async gatewayCatalog() {
+    const [status, models] = await Promise.all([this.gateway.discover(), this.gateway.models()]);
+    return { models, enrollment: status.enrollment, checkedAt: Date.now() };
+  }
+
+  manualInference({ route, cost, prompt }) {
+    const message = typeof prompt === 'string' ? prompt.trim() : '';
+    if (!message || Buffer.byteLength(message) > 4096) throw new Error('Enter a prompt up to 4,096 bytes.');
+    this.start('live', { infer: true, manual: true, route, cost, budget: cost, cap: 1, prompt: message });
+  }
+
+  resumeGatewayReceipt() {
+    const pending = this.claim?.gatewayRequest;
+    if (!pending) throw new Error('There is no saved gateway request to check.');
+    this.start('live', { infer: true, manual: true, resume: true, route: 'gateway', cost: pending.cost, budget: pending.cost, cap: 1 });
+  }
+
+  traceInference(run, phase, message, detail = {}, persist = true) {
+    const previous = this.db.live.lastInference;
+    const current = run.inferenceStartedAt && previous?.startedAt === run.inferenceStartedAt
+      ? previous : {
+        address: this.address, phase, route: run.options.route, mode: run.options.manual ? 'Manual' : 'Automatic',
+        startedAt: Date.now(), cost: run.options.cost, history: [],
+      };
+    run.inferenceStartedAt = current.startedAt;
+    const at = Date.now();
+    if (current.phase !== phase || current.message !== message) {
+      current.history.push({ phase, message, at });
+      current.history = current.history.slice(-12);
+    }
+    this.db.live.lastInference = { ...current, ...detail, phase, message, updatedAt: at };
+    if (persist) this.save();
+  }
+
   view(mode) {
     const { busy, active, status, stats, issue, issueCode, started, due, options, steps, lastFaucetCheck, lastClaimCheck } = this.runs[mode];
     const { total, events, wallet } = this.db[mode];
     const claim = mode === 'live' ? this.claim : null;
     const request = claim?.request;
+    const lastInference = this.db.live.lastInference;
     return {
-      mode, busy, active, status, stats, issue, issueCode, started, due, options, total, events, wallet,
+      mode, busy, active, status, stats, issue, issueCode, started, due,
+      options: options && { cap: options.cap, cost: options.cost, budget: options.budget, route: options.route, manual: options.manual },
+      total, events, wallet,
+      latestInference: lastInference && lastInference.address === wallet?.address ? lastInference : null,
       lastFaucetCheck, lastClaimCheck,
       gatewayModel: this.db.live.gatewayModel?.address === this.address && existsSync(this.gatewayFile) ? this.db.live.gatewayModel.model : null,
       gatewayPending: !!claim?.gatewayRequest,
@@ -336,10 +375,14 @@ export class Automation {
     const run = this.runs[mode];
     if (run.active || run.busy || run.configuring) throw new Error('The runner is already active, stopping, or configuring.');
     if (mode === 'live' && !this.address) throw new Error('Connect a SubWallet account or select the laptop burner first.');
-    const cap = Number(options.cap ?? 3);
-    const cost = Number(options.cost ?? 1);
-    const budget = Number(options.budget ?? 3);
+    const cap = Number(options.cap ?? 1);
+    const costMicros = flopMicros(options.cost ?? 0.1);
+    const budgetMicros = flopMicros(options.budget ?? options.cost ?? 0.1);
+    const cost = costMicros / MICROS_PER_FLOP;
+    const budget = budgetMicros / MICROS_PER_FLOP;
     const infer = options.infer === true;
+    const manual = options.manual === true;
+    const resume = options.resume === true;
     const route = options.route ?? (this.db.live.inference ? 'direct' : 'gateway');
     if (!['gateway', 'direct'].includes(route)) throw new Error('Choose a supported inference route.');
     if (infer && (this.db.live.wallet.kind !== 'laptop' || (route === 'direct' && !this.db.live.inference))) {
@@ -351,19 +394,22 @@ export class Automation {
     if (infer && route !== 'gateway' && this.claim.gatewayRequest) {
       throw new Error('Resume the gateway route to reconcile its pending request before using a direct miner.');
     }
-    if (infer && (![cap, cost, budget].every(Number.isSafeInteger) ||
-        cap < 1 || cap > 100 || cost < 1 || cost > 10 || budget < cost || budget > 100)) {
-      throw new Error('Use whole numbers. Sessions 1–100, per session 1–10 FLOP, and budget up to 100 FLOP.');
+    if (manual && !resume && (this.claim?.gatewayRequest || this.claim?.request?.signature)) {
+      throw new Error('Resolve the saved claim or inference request before submitting another request.');
+    }
+    if (infer && (![cap, costMicros, budgetMicros].every(Number.isSafeInteger) ||
+        cap < 1 || cap > 100 || costMicros < 1 || cost > 10 || budgetMicros < costMicros || budget > 100)) {
+      throw new Error('Use 1–100 sessions, up to 6 decimal places for FLOP limits, up to 10 FLOP per session and up to 100 FLOP total.');
     }
     Object.assign(run, {
       active: true, status: 'Starting', started: Date.now(), stats: emptyStats(), issue: null,
-      pendingChecks: 0, faucetFailures: 0, gatewayChecks: 0, reserved: 0, issueCode: null, steps: {},
-      lastFaucetCheck: null, lastClaimCheck: null,
-      options: infer ? { cap, cost, budget, infer, route } : null,
+      pendingChecks: 0, faucetFailures: 0, gatewayChecks: 0, reservedMicros: 0, issueCode: null, steps: {},
+      lastFaucetCheck: null, lastClaimCheck: null, inferenceStartedAt: null,
+      options: infer ? { cap, cost, budget, costMicros, budgetMicros, infer, route, manual, resume, prompt: options.prompt } : null,
     });
     this.report('wallet', 'done', this.db.live.wallet.kind === 'laptop' ? 'Laptop burner selected' : 'SubWallet selected');
     if (!infer) this.report('inference', 'skipped', 'This run only claims test FLOP.');
-    this.record(mode, 'info', 'Testnet claim monitoring started.');
+    this.record(mode, 'info', resume ? 'Checking saved gateway receipt.' : manual ? 'Manual inference requested.' : 'Testnet claim monitoring started.');
     this.schedule(mode, 0);
   }
 
@@ -395,22 +441,34 @@ export class Automation {
     try {
       await this.liveStep(run);
     } catch (error) {
-      const description = error.path
+      let description = error.path
         ? 'Could not read or save the local runner data (' + error.code + ').'
         : String(error.message).replace(/flop_[A-Za-z0-9_-]{12,512}/g, '[gateway key removed]');
+      if (run.options?.prompt) description = description.replaceAll(run.options.prompt, '[manual prompt omitted]');
       const firstReport = run.issue !== description;
       run.issue = description;
       run.issueCode = error.code ?? null;
+      if (error.refunded && this.claim?.inference && run.options?.route === 'direct') {
+        delete this.claim.inference;
+        this.balanceRevision++;
+        this.report('receipt', 'done', 'Testnet confirmed the escrow refund.');
+      }
       if (run.active && ['GATEWAY_ENROLLMENT_UNAVAILABLE', 'GATEWAY_UNAVAILABLE'].includes(error.code)) {
         if (firstReport) this.record(mode, 'error', description);
         this.report('inference', 'waiting', description, error.code);
         run.status = error.code === 'GATEWAY_UNAVAILABLE' ? 'Waiting for gateway' : 'Waiting for gateway enrollment';
+        if (run.inferenceStartedAt) this.traceInference(run, run.options?.manual ? 'Needs attention' : 'Waiting', description, { code: error.code });
+        if (run.options?.manual) {
+          this.stop(mode, 'Needs attention');
+          return;
+        }
         this.schedule('live', RETRY_ENROLLMENT);
         return;
       }
       for (const [id, stage] of Object.entries(run.steps ?? {})) {
         if (stage.state === 'working') this.report(id, 'failed', description, error.code);
       }
+      if (run.inferenceStartedAt) this.traceInference(run, 'Needs attention', description, { code: error.code ?? null });
       this.record(mode, 'error', description);
       this.stop(mode, 'Needs attention');
     } finally {
@@ -424,13 +482,19 @@ export class Automation {
 
   async liveStep(run) {
     const claim = this.claim;
+    if (run.options?.manual) {
+      if (run.options.resume || claim.gatewayRequest) await this.reconcileGateway(run, claim);
+      else if (run.options.route === 'gateway') await this.inferWithGateway(run, claim);
+      else await this.infer(run, claim);
+      return;
+    }
     if (run.options?.infer && !claim.request?.signature) {
-      const { cap, cost, budget, route } = run.options;
+      const { cap, costMicros, budgetMicros, route } = run.options;
       if (route === 'gateway' && claim.gatewayRequest) {
         await this.reconcileGateway(run, claim);
         return;
       }
-      if (run.stats.inferences >= cap || run.reserved + cost > budget) {
+      if (run.stats.inferences >= cap || run.reservedMicros + costMicros > budgetMicros) {
         this.record('live', 'info', 'The inference session limit or escrow budget was reached.');
         this.stop('live', 'Completed');
         return;
@@ -439,7 +503,7 @@ export class Automation {
         await this.inferWithGateway(run, claim);
         return;
       }
-      if (route === 'direct' && (claim.grantRemaining ?? 0) >= cost) {
+      if (route === 'direct' && flopMicros(claim.grantRemaining ?? 0) >= costMicros) {
         await this.infer(run, claim);
         return;
       }
@@ -573,62 +637,89 @@ export class Automation {
   }
 
   async infer(run, claim) {
-    const { cost } = run.options;
+    const { cost, costMicros, prompt } = run.options;
     run.status = 'Verifying miner and running inference';
+    this.traceInference(run, 'Checking readiness', 'Checking the configured miner and finalized burner balance.', { model: this.db.live.inference.model });
     this.report('inference', 'working', 'Verifying the configured miner and on-chain testnet balance');
     const key = this.readBurner();
     if (burnerAddress(key) !== this.address) throw new Error('The selected burner does not match the local key.');
     const result = await this.upstream.runInference(this.db.live.inference, key, {
-      cost, index: run.stats.inferences,
+      cost, prompt, index: run.stats.inferences,
       active: () => run.active,
       prepare: async intent => {
         if (!run.active) throw new Error('The runner stopped before escrow was submitted.');
         claim.inference = { intent };
-        claim.grantRemaining -= cost;
-        run.reserved += cost;
+        claim.grantRemaining = Math.max(0, flopMicros(claim.grantRemaining ?? 0) - costMicros) / MICROS_PER_FLOP;
+        run.reservedMicros += costMicros;
         this.save();
+        this.traceInference(run, 'Submitting', 'Escrow intent saved. Waiting for the miner to accept the channel.', { channel: intent.channelId });
         this.report('inference', 'working', 'Opened the durable request. Waiting for verified output.');
       },
-      verify: async (receipt, settlement) => {
+      verify: async (receipt, settlement, output) => {
         claim.inference.verified = { receipt, settlement };
-        this.save();
+        this.traceInference(run, 'Checking settlement', 'Miner output verified. Waiting for settlement.', {
+          output: typeof output === 'string' ? output.slice(0, 8192) : null,
+        });
         this.report('inference', 'done', 'Miner output verified.');
         this.report('receipt', 'working', 'Waiting for settlement');
       },
     });
-    if (!result) return;
+    if (!result) {
+      this.traceInference(run, 'Stopped', 'Runner stopped before the inference request was submitted.');
+      return;
+    }
     delete claim.inference;
     this.balanceRevision++;
     this.report('receipt', 'done', 'Wallet-funded inference settled.');
+    this.traceInference(run, 'Settled', 'Testnet confirmed the burner-funded inference settlement.', {
+      code: null, spent: result.spent, tx: result.tx,
+      output: typeof result.output === 'string' ? result.output.slice(0, 8192) : null,
+    }, false);
     this.record('live', 'success', 'Verified inference settled.', s => {
       s.inferences++;
       s.spent += result.spent;
     }, result.tx);
-    this.schedule('live', 5000);
+    if (run.options.manual && run.active) this.stop('live', 'Completed');
+    else {
+      run.inferenceStartedAt = null;
+      this.schedule('live', 5000);
+    }
   }
 
   async inferWithGateway(run, claim) {
     run.status = 'Checking inference gateway';
+    this.traceInference(run, 'Checking readiness', 'Checking gateway availability and the testnet credential.');
     this.report('inference', 'working', 'Checking the testnet gateway and scoped credential');
     let credential = this.readGateway();
     if (credential) {
       await this.gateway.discover();
     } else {
+      if (!claim.grantConfirmedAt && !(claim.grantRemaining > 0)) {
+        throw new TestnetError('GATEWAY_GRANT_REQUIRED', 'Verify a finalized faucet claim in Console or save an existing testnet gateway key.');
+      }
       credential = await this.gateway.enroll(this.address, this.readBurner(), () => run.active);
-      if (!credential) return;
+      if (!credential) {
+        this.traceInference(run, 'Stopped', 'Runner stopped before requesting inference.');
+        return;
+      }
       this.saveGateway(credential);
     }
-    const { cost } = run.options;
+    const { cost, costMicros, prompt } = run.options;
     await this.gateway.inspect(credential, cost);
-    if (!run.active) return;
+    if (!run.active) {
+      this.traceInference(run, 'Stopped', 'Runner stopped before requesting inference.');
+      return;
+    }
     const request = { id: randomUUID(), cost, model: credential.model, credentialId: credentialId(credential.key) };
     claim.gatewayRequest = request;
-    run.reserved += cost;
+    run.reservedMicros += costMicros;
     this.save();
     run.status = 'Running gateway inference';
+    this.traceInference(run, 'Submitting', 'Sending one capped request using the gateway allowance.', { model: credential.model, id: request.id, code: null });
     this.report('inference', 'working', 'Sending a capped inference request for ' + credential.model);
     try {
-      await this.gateway.submit(credential, request);
+      const output = await this.gateway.submit(credential, { ...request, prompt });
+      this.traceInference(run, 'Checking settlement', 'Gateway completion received. Looking up the original receipt.', { output: output ?? null });
       run.issue = null;
       run.issueCode = null;
       this.report('inference', 'done', 'Gateway returned a completion. Checking its receipt.');
@@ -640,6 +731,7 @@ export class Automation {
       }
       run.issue = error.message;
       run.issueCode = error.code ?? null;
+      this.traceInference(run, 'Checking settlement', 'The completion response is uncertain. Looking up the original receipt.', { code: run.issueCode });
       this.report('inference', 'waiting', 'The completion response is uncertain. Checking the original receipt.', error.code);
     }
     if (run.active) await this.reconcileGateway(run, claim);
@@ -647,6 +739,13 @@ export class Automation {
 
   async reconcileGateway(run, claim) {
     run.status = 'Checking gateway receipt';
+    const request = claim.gatewayRequest;
+    if (!request) throw new Error('There is no saved gateway request to check.');
+    const last = this.db.live.lastInference;
+    if (!run.inferenceStartedAt && last?.id === request.id && last.address === this.address) {
+      run.inferenceStartedAt = last.startedAt;
+    }
+    this.traceInference(run, 'Checking settlement', 'Looking up the original gateway receipt.', { id: request.id, model: request.model });
     this.report('receipt', 'working', 'Looking up the original gateway inference request');
     const credential = this.readGateway();
     if (!credential || credential.model !== claim.gatewayRequest.model ||
@@ -660,6 +759,7 @@ export class Automation {
         throw new TestnetError('GATEWAY_RECEIPT_PENDING', 'The original gateway receipt is still pending. Start again to check it. The app will not submit another request while it is unresolved.');
       }
       this.report('receipt', 'waiting', 'No final receipt yet. Checking the same request again shortly.');
+      this.traceInference(run, 'Waiting', 'The receipt is pending. The app will check the same request again.');
       this.schedule('live', 8000);
       return;
     }
@@ -672,6 +772,9 @@ export class Automation {
     run.issue = null;
     run.issueCode = null;
     this.report('receipt', 'done', 'Gateway allowance settlement recorded.');
+    this.traceInference(run, result.completed ? 'Settled' : 'Needs attention',
+      result.completed ? 'Gateway confirmed settlement against its allowance.' : 'Gateway reported a charge without a confirmed completion.',
+      { spent: result.spent, code: null }, false);
     this.record('live', 'success', 'Gateway reported settled allowance use.', stats => {
       if (result.completed) stats.inferences++;
       stats.gatewaySpent += result.spent;
@@ -679,7 +782,11 @@ export class Automation {
     if (!result.completed) {
       throw new TestnetError('GATEWAY_COMPLETION_UNVERIFIED', 'The gateway settled a charge but no successful completion was confirmed. The app paused before making another request.');
     }
-    this.schedule('live', 5000);
+    if (run.options.manual && run.active) this.stop('live', 'Completed');
+    else {
+      run.inferenceStartedAt = null;
+      this.schedule('live', 5000);
+    }
   }
 
   async approve(body) {

@@ -129,3 +129,14 @@ summary { cursor: pointer; color: var(--muted); font-size: .86rem; }
   .heading-row { gap: 6px; }
   #steps li { grid-template-columns: 9px minmax(95px, 1.15fr) minmax(0, 1.65fr); gap: 7px; }
 }
+.dashboard-tabs { margin-bottom: 18px; }
+.inference-grid { margin-bottom: 18px; }
+#manual-inference-form { display: grid; gap: 12px; margin-top: 18px; }
+#manual-inference-form button { justify-self: start; }
+#manual-prompt, #inference-diagnostics { width: 100%; font: inherit; color: #edf1fa; background: #0d1420; border: 1px solid var(--edge); border-radius: 8px; padding: 10px; }
+#inference-diagnostics { margin-top: 12px; }
+#catalog-models, #inference-steps { padding-left: 1.25rem; }
+#catalog-models li, #inference-steps li { color: var(--muted); font-size: .86rem; overflow-wrap: anywhere; margin: 6px 0; }
+#inference-output-panel { margin-top: 18px; }
+#inference-output-panel h3 { margin: 0; font-size: .95rem; }
+#inference-output { margin-bottom: 0; padding: 12px; border: 1px solid var(--edge); border-radius: 8px; background: #0d1420; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }

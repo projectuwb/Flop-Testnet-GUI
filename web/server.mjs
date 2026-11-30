@@ -194,6 +194,16 @@ export function createDashboard({
         return response(res, 200, await automation.verifySavedClaim(body.height));
       case '/api/check-inference':
         return response(res, 200, await automation.checkInference(body.route));
+      case '/api/gateway-catalog':
+        return response(res, 200, await automation.gatewayCatalog());
+      case '/api/manual-inference':
+        automation.manualInference(body);
+        updateWakeRequest();
+        break;
+      case '/api/resume-inference':
+        automation.resumeGatewayReceipt();
+        updateWakeRequest();
+        break;
       case '/api/export-wallet':
         if (!admin) return response(res, 403, { error: 'Export the burner keystore from the laptop.' });
         return response(res, 200, await automation.exportKeystore(body.password));
@@ -235,8 +245,10 @@ export function createDashboard({
       case '/api/start':
       case '/api/stop':
         if (body.mode !== undefined && body.mode !== 'live') throw new Error('Unknown runner.');
-        if (path.endsWith('/start')) automation.start('live', body.options);
-        else automation.stop('live');
+        if (path.endsWith('/start')) {
+          const { infer, route, cap, cost, budget } = body.options ?? {};
+          automation.start('live', { infer, route, cap, cost, budget });
+        } else automation.stop('live');
         updateWakeRequest();
         break;
       default:

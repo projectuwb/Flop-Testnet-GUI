@@ -3,6 +3,7 @@ const show = (id, visible) => { el(id).hidden = !visible; };
 const text = (id, value) => { if (el(id).textContent !== value) el(id).textContent = value; };
 const time = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 const number = new Intl.NumberFormat();
+const flopNumber = new Intl.NumberFormat(undefined, { maximumFractionDigits: 9 });
 const fragment = new URLSearchParams(location.hash.slice(1));
 let token = fragment.get('access') || sessionStorage.getItem('flop-access');
 let lifetime = false;
@@ -10,6 +11,8 @@ let snapshot, busy = false, wallet;
 let reviewedBackup, previousSteps;
 let connected = false, lastContact, connectionIssue;
 let manualCheckBusy = false, lastManualCheck;
+let lastInferenceCheck, previousInferenceSteps;
+let catalogBusy = false, catalogLoaded = false;
 const onLaptop = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
 
 if (fragment.has('access') || fragment.has('pair')) history.replaceState(null, '', location.pathname);
@@ -66,6 +69,7 @@ function disconnected(error) {
   el('notice').dataset.disconnect = 'true';
   render();
   el('copy-diagnostics').disabled = false;
+  el('copy-inference-diagnostics').disabled = false;
 }
 
 const stepLabels = { waiting: 'Waiting', working: 'In progress', done: 'Done', failed: 'Failed', skipped: 'Skipped' };
@@ -132,11 +136,40 @@ function events(items) {
   }
 }
 
+const routeLabels = { gateway: 'Gateway allowance', direct: 'Direct miner · burner balance' };
+
+function renderInference(workflow) {
+  el('copy-inference-diagnostics').disabled = false;
+  text('inference-status', workflow?.message ?? 'Every request shows its route, output and settlement status here.');
+  el('inference-status').classList.toggle('bad', workflow?.phase === 'Needs attention');
+  text('inference-metadata', workflow ? [workflow.phase, workflow.mode, routeLabels[workflow.route], workflow.model,
+    'Cap ' + workflow.cost + ' test FLOP', workflow.spent === undefined ? null : 'Settled ' + workflow.spent + ' test FLOP',
+    workflow.updatedAt ? time.format(workflow.updatedAt) : null].filter(Boolean).join(' · ') : '');
+  show('inference-output-panel', !!workflow?.output);
+  text('inference-output', workflow?.output ?? '');
+  const history = workflow?.history ?? [];
+  const serialized = JSON.stringify(history);
+  if (serialized === previousInferenceSteps) return;
+  previousInferenceSteps = serialized;
+  el('inference-steps').replaceChildren(...history.map(step => {
+    const item = document.createElement('li');
+    const label = document.createElement('strong');
+    label.textContent = step.phase;
+    const detail = document.createElement('span');
+    detail.textContent = step.message;
+    const when = document.createElement('time');
+    when.dateTime = new Date(step.at).toISOString();
+    when.textContent = time.format(step.at);
+    item.append(label, detail, when);
+    return item;
+  }));
+}
+
 function render() {
   for (const id of ['check-faucet', 'check-inference']) el(id).disabled = !connected || manualCheckBusy;
+  el('refresh-catalog').disabled = !connected || catalogBusy;
   el('run-stats').setAttribute('aria-pressed', String(!lifetime));
   el('total-stats').setAttribute('aria-pressed', String(lifetime));
-  show('settings', !!snapshot && el('infer').checked && snapshot.live.wallet?.kind === 'laptop');
   if (!snapshot) return;
   const power = snapshot.power;
   show('power-controls', power.supported && (snapshot.desktop || power.enabled));
@@ -153,6 +186,7 @@ function render() {
   el('power-status').classList.toggle('bad', connected && power.status === 'failed');
   const state = snapshot.live;
   renderProgress(state);
+  renderInference(state.latestInference);
   show('verify-claim-form', !!(state.pending && state.tx));
   show('verify-claim-hint', state.active);
   for (const id of ['claim-block', 'verify-claim']) {
@@ -176,8 +210,8 @@ function render() {
   show('miner-details', snapshot.desktop && laptopWallet);
   show('gateway-details', snapshot.desktop && laptopWallet);
   show('inference-option', !!canInfer);
-  show('route-option', !!canInfer && el('infer').checked);
-  show('settings', !!canInfer && el('infer').checked);
+  show('route-option', !!laptopWallet);
+  show('settings', !!laptopWallet);
   el('infer').disabled = locked;
   el('route').disabled = locked || state.gatewayPending;
   el('route').querySelector('option[value="direct"]').disabled = !state.inference;
@@ -185,13 +219,27 @@ function render() {
   const inferenceNote = state.inferenceHold
     ? 'Spending paused. Review channel ' + state.inferenceHold + ' before proceeding.'
     : state.gatewayPending
-      ? 'A gateway request needs a receipt. Start with inference enabled to check that same request.'
-    : state.wallet?.kind === 'mobile'
-      ? 'SubWallet signs faucet claims. Automated inference uses the separate laptop burner.'
+      ? 'A saved gateway request is awaiting its receipt.'
+    : !laptopWallet
+      ? 'Select the laptop burner in Console to run inference.'
       : state.gatewayModel
-        ? 'Gateway model: ' + state.gatewayModel + '. Requests use the gateway allowance.'
-        : 'The app checks gateway enrollment after a finalized grant. Gateway allowance use is tracked separately from burner spending.';
+        ? 'Saved gateway model · ' + state.gatewayModel
+        : 'The gateway requires a testnet key. New keys can be requested after a finalized grant when enrollment is open.';
   text('inference-block', inferenceNote);
+  text('route-help', laptopWallet ? el('route').value === 'gateway'
+    ? 'Requests use your gateway key’s allowance.'
+    : 'Requests use the burner wallet’s test FLOP. Testnet transaction fees are additional.' : '');
+  show('automation-inference-summary', !!canInfer && el('infer').checked);
+  text('automation-inference-summary', routeLabels[el('route').value] + ' · ' + el('cap').value + ' session(s) · ' +
+    el('cost').value + ' FLOP cap · ' + el('budget').value + ' FLOP budget. Edit in Inference.');
+  const manualLocked = locked || !canInfer || state.pending || state.gatewayPending;
+  el('send-inference').disabled = manualLocked;
+  el('manual-prompt').disabled = manualLocked;
+  text('manual-inference-hint', state.pending ? 'Verify the saved claim in Console before sending a request.'
+    : state.active ? 'Stop the runner before sending a manual request.' : '');
+  show('resume-inference', state.gatewayPending);
+  el('resume-inference').disabled = locked;
+  el('stop-inference').disabled = busy || !connected || !state.active;
   for (const id of ['miner-settings', 'gateway-settings']) {
     for (const input of el(id).elements) input.disabled = locked;
   }
@@ -232,8 +280,8 @@ function render() {
   text('received', number.format(stats.received) + ' FLOP received');
   text('inferences', number.format(stats.inferences));
   text('progress-label', !lifetime && state.options ? 'of ' + state.options.cap + ' planned' : 'Completed');
-  text('spent', number.format(stats.spent));
-  text('gateway-spent', number.format(stats.gatewaySpent ?? 0));
+  text('spent', flopNumber.format(stats.spent));
+  text('gateway-spent', flopNumber.format(stats.gatewaySpent ?? 0));
   text('budget-label', 'From the burner wallet');
   text('issues', number.format(stats.issues));
   text('issue-label', stats.issues ? 'See activity for details' : 'No issues recorded');
@@ -279,8 +327,9 @@ async function subwallet() {
   return wallet;
 }
 
-el('copy-diagnostics').onclick = async () => {
+async function copyDiagnostics(button, fallback) {
   const { runtime, live } = snapshot ?? {};
+  const workflow = live?.latestInference;
   const report = [
     'FLOP Console · Testnet diagnostics',
     'Time: ' + new Date().toISOString(),
@@ -295,9 +344,20 @@ el('copy-diagnostics').onclick = async () => {
     ...(live?.pending ? ['Claim recovery: original signed request saved' + (live.tx ? ' · public transaction ' + live.tx : '')] : []),
     ...(live?.due ? ['Next scheduled check: ' + new Date(live.due).toISOString()] : []),
     ...(lastManualCheck ? ['Manual check: ' + lastManualCheck] : []),
+    ...(lastInferenceCheck ? ['Inference readiness: ' + lastInferenceCheck] : []),
     ...(live?.issue ? ['Issue: ' + live.issue, ...(live.issueCode ? ['Code: ' + live.issueCode] : [])] : []),
     ...(!el('notice').hidden ? ['Dashboard message: ' + el('notice').textContent] : []),
     ...(live?.steps ?? []).map(step => step.label + ' · ' + stepLabels[step.state] + (step.detail ? ' · ' + step.detail : '')),
+    ...(workflow ? [
+      '', 'Inference workflow (UTC)',
+      [workflow.mode, routeLabels[workflow.route], workflow.model, 'Cap ' + workflow.cost + ' test FLOP'].filter(Boolean).join(' · '),
+      ...(workflow.id ? ['Request ID: ' + workflow.id] : []),
+      ...(workflow.channel ? ['Channel: ' + workflow.channel] : []),
+      ...(workflow.tx ? ['Settlement transaction: ' + workflow.tx] : []),
+      ...(workflow.spent === undefined ? [] : ['Settled test FLOP: ' + workflow.spent]),
+      ...(workflow.code ? ['Inference code: ' + workflow.code] : []),
+      ...workflow.history.map(step => new Date(step.at).toISOString() + ' · ' + step.phase + ' · ' + step.message),
+    ] : []),
     ...(live?.events?.length ? [
       '', 'Recent activity (UTC)',
       ...live.events.slice(0, 10).map(event => new Date(event.time).toISOString() + ' · ' + event.level + ' · ' + event.message),
@@ -305,33 +365,77 @@ el('copy-diagnostics').onclick = async () => {
   ].join('\n');
   try {
     await navigator.clipboard.writeText(report);
-    text('copy-diagnostics', 'Copied');
-    setTimeout(() => text('copy-diagnostics', 'Copy diagnostics'), 1800);
+    text(button, 'Copied');
+    setTimeout(() => text(button, 'Copy diagnostics'), 1800);
   } catch {
-    el('diagnostics').value = report;
-    show('diagnostics', true);
-    el('diagnostics').select();
+    el(fallback).value = report;
+    show(fallback, true);
+    el(fallback).select();
   }
-};
-async function manualCheck(path, body) {
+}
+el('copy-diagnostics').onclick = () => copyDiagnostics('copy-diagnostics', 'diagnostics');
+el('copy-inference-diagnostics').onclick = () => copyDiagnostics('copy-inference-diagnostics', 'inference-diagnostics');
+
+async function manualCheck(path, body, output = 'manual-check-result') {
   if (!connected || manualCheckBusy) return;
   manualCheckBusy = true;
-  text('manual-check-result', 'Checking public service status…');
-  show('manual-check-result', true);
+  text(output, 'Checking readiness…');
+  show(output, true);
   render();
+  let result;
   try {
     const { message, next } = await api(path, body);
-    lastManualCheck = message + (next ? ' Suggested next check ' + time.format(next) + '.' : '');
+    result = message + (next ? ' Suggested next check ' + time.format(next) + '.' : '');
   } catch (error) {
-    lastManualCheck = error.message;
+    result = error.message;
   } finally {
-    text('manual-check-result', lastManualCheck);
+    if (path === 'check-inference') lastInferenceCheck = result;
+    else lastManualCheck = result;
+    text(output, result);
     manualCheckBusy = false;
     render();
   }
 }
 el('check-faucet').onclick = () => void manualCheck('check-faucet', {});
-el('check-inference').onclick = () => void manualCheck('check-inference', { route: snapshot?.live.options?.route ?? el('route').value });
+el('check-inference').onclick = () => void manualCheck('check-inference', { route: el('route').value }, 'inference-check-result');
+
+async function loadCatalog() {
+  if (catalogBusy || !connected) return;
+  catalogBusy = true;
+  show('catalog-details', true);
+  el('catalog-details').open = true;
+  text('catalog-status', 'Checking the gateway catalog…');
+  render();
+  try {
+    const { models, enrollment, checkedAt } = await api('gateway-catalog', {});
+    catalogLoaded = true;
+    text('catalog-summary', models.length + (models.length === 1 ? ' gateway model' : ' gateway models'));
+    text('catalog-status', (enrollment ? 'New wallet enrollment is advertised.' : 'New wallet enrollment is unavailable.') +
+      ' Last checked ' + time.format(checkedAt) + '. Capacity is reported by the gateway.');
+    el('catalog-models').replaceChildren(...models.map(model => {
+      const item = document.createElement('li');
+      item.textContent = model.id + (Number.isSafeInteger(model.capacity) ? ' · ' + number.format(model.capacity) + ' tokens/min' : '');
+      return item;
+    }));
+    el('gateway-model-options').replaceChildren(...models.map(model => new Option(model.name, model.id)));
+  } catch (error) {
+    text('catalog-status', error.message);
+  } finally {
+    catalogBusy = false;
+    render();
+  }
+}
+
+function selectTab(next) {
+  for (const tab of ['console', 'inference']) {
+    show(tab + '-view', tab === next);
+    el('tab-' + tab).setAttribute('aria-pressed', String(tab === next));
+  }
+  if (next === 'inference' && !catalogLoaded) void loadCatalog();
+}
+el('tab-console').onclick = () => selectTab('console');
+el('tab-inference').onclick = () => selectTab('inference');
+el('refresh-catalog').onclick = loadCatalog;
 el('verify-claim-form').onsubmit = event => {
   event.preventDefault();
   void manualCheck('verify-claim', { height: el('claim-block').valueAsNumber });
@@ -404,6 +508,8 @@ el('restore-wallet').onclick = act(async () => {
   }
 });
 el('infer').onchange = render;
+el('route').onchange = render;
+el('settings').oninput = render;
 el('gateway-settings').onsubmit = event => {
   event.preventDefault();
   void act(async () => {
@@ -421,18 +527,33 @@ el('miner-settings').onsubmit = event => {
     await api('inference', {
       miner: el('miner').value.trim(), endpoint: el('endpoint').value.trim(), model: el('model').value.trim(),
     });
+    el('route').value = 'direct';
     el('miner-details').open = false;
   })();
 };
 
-el('start').onclick = act(async () => {
-  if (!el('settings').hidden && !el('settings').reportValidity()) return;
-  await api('start', { options: {
-    cap: el('cap').value, cost: el('cost').value, budget: el('budget').value,
-    infer: !el('inference-option').hidden && el('infer').checked, route: el('route').value,
-  } });
-});
+el('start').onclick = () => {
+  const infer = !el('inference-option').hidden && el('infer').checked;
+  if (infer && !el('settings').checkValidity()) {
+    selectTab('inference');
+    el('settings').reportValidity();
+    return;
+  }
+  void act(() => api('start', { options: {
+    cap: el('cap').valueAsNumber, cost: el('cost').valueAsNumber, budget: el('budget').valueAsNumber, infer, route: el('route').value,
+  } }))();
+};
 el('stop').onclick = act(() => api('stop', {}));
+el('stop-inference').onclick = el('stop').onclick;
+el('resume-inference').onclick = act(() => api('resume-inference', {}));
+el('manual-inference-form').onsubmit = event => {
+  event.preventDefault();
+  if (!el('cost').reportValidity()) return;
+  void act(async () => {
+    await api('manual-inference', { route: el('route').value, cost: el('cost').valueAsNumber, prompt: el('manual-prompt').value });
+    el('manual-prompt').value = '';
+  })();
+};
 el('burner').onclick = act(() => {
   const accepted = confirm('Use a separate testnet wallet generated on this laptop? Claims go to that wallet. Its local private key stays on the laptop so future faucet requests can be signed automatically.');
   if (accepted) return api('burner', {});

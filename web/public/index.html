@@ -24,6 +24,11 @@
       </div>
       <span class="badge good">FLOP testnet</span>
     </section>
+    <nav class="dashboard-tabs switch" aria-label="Dashboard views">
+      <button id="tab-console" type="button" aria-pressed="true">Console</button>
+      <button id="tab-inference" type="button" aria-pressed="false">Inference</button>
+    </nav>
+    <div id="console-view">
     <div class="grid">
       <section class="card runner" aria-labelledby="runner-title">
         <div class="section-top">
@@ -65,37 +70,9 @@
             <select id="account" aria-label="SubWallet account"></select>
             <button id="use-account" type="button" class="secondary">Use account</button>
           </div>
-          <p id="inference-block" class="alert warn"></p>
-          <details id="gateway-details" hidden>
-            <summary>Use an existing testnet gateway key</summary>
-            <form id="gateway-settings" autocomplete="off">
-              <label>FLOP gateway key<input id="gateway-key" type="password" autocomplete="off" required></label>
-              <label>Authorized model slug<input id="gateway-model" placeholder="e.g. qwen/qwen3-8b" required></label>
-              <button class="secondary" id="save-gateway">Check and save key</button>
-            </form>
-          </details>
-          <details id="miner-details" hidden>
-            <summary>Configure independent miner</summary>
-            <form id="miner-settings" autocomplete="off">
-              <label>Miner’s testnet SS58 address<input id="miner" required></label>
-              <label>Public HTTPS session URL<input id="endpoint" type="url" placeholder="https://…" required></label>
-              <label>Exact model slug<input id="model" required></label>
-              <button class="secondary" id="save-miner">Save miner</button>
-            </form>
-          </details>
-          <label id="inference-option" hidden><input id="infer" type="checkbox"> Run capped inference</label>
-          <label id="route-option" hidden>Inference route
-            <select id="route">
-              <option value="gateway">FLOP gateway allowance</option>
-              <option value="direct">Direct miner · burner balance</option>
-            </select>
-          </label>
+          <label id="inference-option" hidden><input id="infer" type="checkbox"> Include capped inference</label>
+          <p id="automation-inference-summary" class="hint" hidden></p>
         </div>
-        <form id="settings" autocomplete="off">
-          <label>Session limit<input id="cap" type="number" min="1" max="100" value="3" required></label>
-          <label>FLOP cap per session<input id="cost" type="number" min="1" max="10" value="1" required></label>
-          <label>Run budget · FLOP<input id="budget" type="number" min="1" max="100" value="3" required></label>
-        </form>
         <div id="approval" class="alert warn" hidden>
           <p>Approve this claim in SubWallet to continue.</p>
           <button id="approve" type="button" class="secondary">Review and sign</button>
@@ -135,7 +112,6 @@
       </div>
       <div class="buttons readonly-checks">
         <button id="check-faucet" class="secondary" type="button" disabled>Check faucet now</button>
-        <button id="check-inference" class="secondary" type="button" disabled>Check inference readiness</button>
       </div>
       <form id="verify-claim-form" class="buttons readonly-checks" hidden>
         <label>Saved claim’s block number<input id="claim-block" type="number" min="1" step="1" required></label>
@@ -167,6 +143,81 @@
       <div class="section-top"><div><h2 id="activity-title">Activity</h2><p>Recent events on live testnet.</p></div></div>
       <ul id="events"></ul>
     </section>
+    </div>
+    <div id="inference-view" hidden>
+      <div class="grid inference-grid">
+        <section class="card runner" aria-labelledby="inference-title">
+          <div class="section-top">
+            <div><h2 id="inference-title">Inference</h2><p>Choose a route and set limits for manual requests and console automation.</p></div>
+          </div>
+          <p id="inference-block" class="alert warn"></p>
+          <details id="gateway-details" hidden>
+            <summary>Use an existing testnet gateway key</summary>
+            <form id="gateway-settings" autocomplete="off">
+              <label>FLOP gateway key<input id="gateway-key" type="password" autocomplete="off" required></label>
+              <label>Authorized model slug<input id="gateway-model" list="gateway-model-options" placeholder="e.g. qwen/qwen3-8b" required></label>
+              <button class="secondary" id="save-gateway">Check and save key</button>
+            </form>
+          </details>
+          <details id="miner-details" hidden>
+            <summary>Configure independent miner</summary>
+            <form id="miner-settings" autocomplete="off">
+              <label>Miner’s testnet SS58 address<input id="miner" required></label>
+              <label>Public HTTPS session URL<input id="endpoint" type="url" placeholder="https://…" required></label>
+              <label>Exact model slug<input id="model" required></label>
+              <button class="secondary" id="save-miner">Save miner</button>
+            </form>
+          </details>
+          <label id="route-option" hidden>Inference route
+            <select id="route">
+              <option value="gateway">FLOP gateway allowance</option>
+              <option value="direct">Direct miner · burner balance</option>
+            </select>
+          </label>
+          <p id="route-help" class="hint"></p>
+          <form id="settings" autocomplete="off">
+            <label>Session limit<input id="cap" type="number" min="1" max="100" value="1" required></label>
+            <label>Test FLOP cap per session<input id="cost" type="number" min="0.000001" max="10" step="0.000001" value="0.1" required></label>
+            <label>Run budget · test FLOP<input id="budget" type="number" min="0.000001" max="100" step="0.000001" value="0.1" required></label>
+          </form>
+          <div class="buttons">
+            <button id="check-inference" class="secondary" type="button" disabled>Check route readiness</button>
+            <button id="refresh-catalog" class="secondary" type="button" disabled>Refresh model catalog</button>
+          </div>
+          <p id="inference-check-result" class="hint" role="status" hidden></p>
+          <details id="catalog-details" hidden>
+            <summary id="catalog-summary">Gateway models</summary>
+            <p id="catalog-status" class="hint"></p>
+            <ul id="catalog-models"></ul>
+          </details>
+          <datalist id="gateway-model-options"></datalist>
+        </section>
+        <section class="card" aria-labelledby="manual-title">
+          <div class="section-top">
+            <div><h2 id="manual-title">Manual inference</h2><p>Send one prompt using the selected route and per-session cap.</p></div>
+          </div>
+          <form id="manual-inference-form">
+            <label>Prompt<textarea id="manual-prompt" rows="5" maxlength="4096" placeholder="Explain why software release checksums are useful in two sentences." required></textarea></label>
+            <button id="send-inference" class="primary" type="submit" disabled>Send one request</button>
+          </form>
+          <p id="manual-inference-hint" class="hint"></p>
+          <div class="buttons readonly-checks">
+            <button id="resume-inference" class="secondary" type="button" hidden>Check saved receipt</button>
+            <button id="stop-inference" class="secondary" type="button" disabled>Stop runner</button>
+          </div>
+        </section>
+      </div>
+      <section class="card progress" aria-labelledby="inference-progress-title">
+        <div class="section-top">
+          <div><h2 id="inference-progress-title">Inference workflow</h2><p id="inference-status" role="status">Every request shows its route, output and settlement status here.</p></div>
+          <button id="copy-inference-diagnostics" class="secondary" type="button" disabled>Copy diagnostics</button>
+        </div>
+        <p id="inference-metadata" class="hint"></p>
+        <ol id="inference-steps"></ol>
+        <div id="inference-output-panel" hidden><h3>Model output</h3><pre id="inference-output"></pre></div>
+        <textarea id="inference-diagnostics" rows="6" aria-label="Copyable inference diagnostics" readonly hidden></textarea>
+      </section>
+    </div>
   </main>
 </body>
 </html>

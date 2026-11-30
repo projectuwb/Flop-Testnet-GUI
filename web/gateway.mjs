@@ -1,4 +1,5 @@
 import { GENESIS, requestJson, signClaim, TestnetError } from './testnet.mjs';
+import { flopRaw } from './inference-budget.mjs';
 
 export const GATEWAY = 'https://gateway.testnet.flop.network';
 const CHALLENGE = '/v1/enroll/wallet/challenge';
@@ -64,6 +65,19 @@ export function createGateway(fetcher = fetch) {
     return { enrollment: advertised.wallet_enrollment === GATEWAY + CHALLENGE };
   }
 
+  async function models() {
+    const catalog = await checkAvailability('/v1/models', 'Gateway catalog');
+    if (!Array.isArray(catalog.data)) throw new TestnetError('GATEWAY_MODEL', 'Gateway did not return a model catalog.');
+    return catalog.data.filter(entry => typeof entry?.id === 'string' && /^[a-z0-9_.\/-]{2,128}$/i.test(entry.id))
+      .map(entry => {
+        const capacity = entry['x-flop']?.capacity_tpm;
+        return {
+          id: entry.id, name: typeof entry.name === 'string' ? entry.name.slice(0, 100) : entry.id,
+          capacity: Number.isSafeInteger(capacity) && capacity >= 0 ? capacity : null,
+        };
+      });
+  }
+
   async function inspect({ key, model }, cost) {
     const info = requireOk(await call('/v1/keys/me', { headers: headers(key) }), 'Gateway credential check');
     if (!Number.isFinite(info.remaining_quota) || info.remaining_quota <= 0 ||
@@ -98,16 +112,20 @@ export function createGateway(fetcher = fetch) {
     return gatewayCredential(issued.key, issued.model);
   }
 
-  async function submit({ key, model }, { id, cost }) {
+  async function submit({ key, model }, { id, cost, prompt = PROMPT }) {
     const result = await call('/v1/chat/completions', {
       headers: { ...headers(key), 'X-Request-ID': id, 'Idempotency-Key': id },
       body: {
-        model, messages: [{ role: 'user', content: PROMPT }], max_tokens: 128,
+        model, messages: [{ role: 'user', content: prompt }], max_tokens: 128,
         stream: false, max_cost_flop: cost, max_wait_ms: 60_000,
       },
       timeout: 75_000,
     });
-    if (result.response.ok) return;
+    if (result.response.ok) {
+      const output = result.data.choices?.[0]?.message?.content;
+      if (typeof output === 'string' && output.trim()) return output.slice(0, 8192);
+      throw new TestnetError('GATEWAY_OUTPUT_UNAVAILABLE', 'The gateway response had no readable completion. Checking the original receipt.');
+    }
     try {
       requireOk(result, 'Gateway inference request');
     } catch (error) {
@@ -126,7 +144,7 @@ export function createGateway(fetcher = fetch) {
     if (data.state === 'released') return { stage: 'released' };
     if (data.state === 'settled' && typeof data.settled_spend_raw === 'string' && /^\d{1,40}$/.test(data.settled_spend_raw)) {
       const raw = BigInt(data.settled_spend_raw);
-      if (raw <= BigInt(cost) * SCALE) {
+      if (raw <= flopRaw(cost)) {
         return {
           stage: 'settled', spent: Number(raw) / Number(SCALE),
           completed: Number.isInteger(data.response_status) && data.response_status >= 200 && data.response_status < 300,
@@ -137,5 +155,5 @@ export function createGateway(fetcher = fetch) {
     return { stage: 'pending' };
   }
 
-  return { discover, inspect, enroll, submit, receipt };
+  return { discover, models, inspect, enroll, submit, receipt };
 }
