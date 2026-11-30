@@ -1,7 +1,7 @@
 import { createPrivateKey } from 'node:crypto';
 import { isIP } from 'node:net';
 import { accountBytes, GENESIS, RPC, TestnetError } from './testnet.mjs';
-import { flopRaw } from './inference-budget.mjs';
+import { availableEscrow, flopRaw } from './inference-budget.mjs';
 
 const FLOP = 10n ** 18n;
 const prompts = [
@@ -40,6 +40,21 @@ export async function probeMiner(settings) {
   return probe.status;
 }
 
+export async function estimateWalletEscrow(api, finalized, signer, settings, free, reserve) {
+  const minimum = settings.minimum == null ? 1n : flopRaw(settings.minimum);
+  if (free <= reserve + minimum) return { escrow: 0n, recoveryFee: 0n };
+  const hash = '0x' + '00'.repeat(32);
+  const tx = api.tx.computeChannel;
+  const fee = async call => BigInt((await call.paymentInfo(signer)).partialFee.toString());
+  const recoveryFees = await Promise.all([tx.expireForceOpen(hash), tx.timeout(hash), tx.finalize(hash)].map(fee));
+  const recoveryFee = recoveryFees.reduce((largest, value) => value > largest ? value : largest, 0n);
+  const blockMillis = BigInt(finalized.consts.babe.expectedBlockTime.toString());
+  const duration = (1_200_000n + blockMillis - 1n) / blockMillis;
+  const escrow = await availableEscrow(free, reserve, minimum, amount => fee(tx.forceOpen(settings.miner, hash, hash, hash, 0, hash,
+    { max_turns: 1, max_duration: duration.toString(), reattest_every: 1 }, amount, '0')), recoveryFee);
+  return { escrow, recoveryFee };
+}
+
 export async function runInference(settings, key, options) {
   const [{ FlopClient, runDirectSession, computeChannel, getDirectSessionDiagnostics }, { Keyring }, { cryptoWaitReady }] = await Promise.all([
     import('@flop-labs/sdk'), import('@polkadot/keyring'), import('@polkadot/util-crypto'),
@@ -62,12 +77,14 @@ export async function runInference(settings, key, options) {
     const head = await client.api.rpc.chain.getFinalizedHead();
     const finalized = await client.api.at(head);
     const balance = await finalized.query.system.account(signer.address);
-    const escrow = flopRaw(options.cost);
     const free = BigInt(balance.data.free.toString());
     const frozen = BigInt(balance.data.frozen.toString());
     const deposit = BigInt(finalized.consts.balances.existentialDeposit.toString());
     const reserve = frozen > deposit ? frozen : deposit;
-    if (free <= escrow + reserve) {
+    const { escrow, recoveryFee } = options.useWalletBalance
+      ? await estimateWalletEscrow(client.api, finalized, signer, settings, free, reserve)
+      : { escrow: flopRaw(options.cost), recoveryFee: 0n };
+    if (!escrow || free < escrow + reserve) {
       throw new TestnetError('INFERENCE_FUNDS_LOW', 'Finalized balance cannot cover the requested escrow and fees.');
     }
     if (!options.active()) return null;
@@ -87,7 +104,7 @@ export async function runInference(settings, key, options) {
         const fee = await client.api.tx.computeChannel.forceOpen(intent.miner, intent.modelHash, intent.measuredRoot,
           intent.decodePolicyHash, intent.precision, sessionKey.publicKey,
           { max_turns: 1, max_duration: intent.maxDuration, reattest_every: 1 }, intent.escrow, intent.nonce).paymentInfo(signer);
-        if (free < escrow + reserve + BigInt(fee.partialFee.toString())) {
+        if (free < escrow + reserve + recoveryFee + BigInt(fee.partialFee.toString())) {
           throw new TestnetError('INFERENCE_FUNDS_LOW', 'Finalized balance cannot cover the requested escrow and estimated opening fee.');
         }
         await options.prepare(intent);

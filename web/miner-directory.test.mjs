@@ -38,7 +38,7 @@ test('refresh adds known operator rows and ignores unrelated accounts and endpoi
   assert.equal(fromNetwork.entries.length, 69);
   assert.ok(fromNetwork.checkedAt);
   assert.equal(minerCost(fromNetwork.entries[0], 0.02), null);
-  assert.equal(minerCost(fromNetwork.entries[0], 0.1), 0.03);
+  assert.equal(minerCost(fromNetwork.entries[0], 0.1), 0.1);
   assert.equal(minerCost({ minimum: null }, 0.1), null);
   const offline = new MinerDirectory(async () => new Response('', { status: 503 }));
   await offline.refresh();

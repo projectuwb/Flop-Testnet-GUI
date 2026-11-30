@@ -16,3 +16,14 @@ export function flopRaw(value) {
   if (!Number.isSafeInteger(micros) || micros <= 0) throw new Error('Invalid test FLOP limit.');
   return BigInt(micros) * RAW_PER_MICRO;
 }
+
+export async function availableEscrow(free, reserve, minimum, openingFee, recoveryFee) {
+  if (free <= reserve + minimum) return 0n;
+  const available = free - reserve - recoveryFee;
+  if (available <= minimum) return 0n;
+  let escrow = available - await openingFee(available);
+  if (escrow <= 0n) return 0n;
+  const verifiedFee = await openingFee(escrow);
+  if (escrow + verifiedFee > available) escrow = available - verifiedFee;
+  return escrow >= minimum ? escrow : 0n;
+}

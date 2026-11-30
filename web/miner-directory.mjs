@@ -77,7 +77,7 @@ export function parseOperatorListings(html) {
 
 export function minerCost(entry, ceiling) {
   if (entry.minimum === null || entry.minimum > ceiling) return null;
-  return Math.min(ceiling, Math.max(0.02, entry.minimum));
+  return ceiling;
 }
 
 export async function checkPublicMinerHost(endpoint) {

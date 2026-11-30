@@ -113,11 +113,12 @@ test('Console automation uses an existing burner balance even if a gateway route
   let sessions = 0;
   const { runner } = fixture(t, {
     preflight: async () => assert.fail('The burner already has funds'),
-    runInference: async (_, _key, { cost, waitForFunds, prepare }) => {
-      assert.equal(cost, 0.1);
+    runInference: async (_, _key, { cost, waitForFunds, prepare, useWalletBalance }) => {
+      assert.equal(cost, null);
+      assert.equal(useWalletBalance, true);
       assert.equal(waitForFunds, true);
       if (sessions++ >= 2) return { needsFunds: true };
-      await prepare({ channelId: TX });
+      await prepare({ channelId: TX, escrow: '970000000000000000' });
       return { spent: 0.05, tx: TX };
     },
   });
@@ -130,7 +131,7 @@ test('Console automation uses an existing burner balance even if a gateway route
   const token = new URLSearchParams(desktop.hash.slice(1)).get('access');
   const start = () => fetch(desktop.origin + '/api/start', {
     method: 'POST', headers: { Authorization: 'Bearer ' + token, Origin: desktop.origin, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ target: 'inference', options: { route: 'gateway' } }),
+    body: JSON.stringify({ target: 'inference', options: { route: 'gateway', cost: 0.01 } }),
   });
   assert.equal(runner.view('live').active, false);
   runner.configureInference({ miner: burnerAddress(makeKey()), endpoint: 'https://example.org', model: 'mining/model' });
@@ -142,11 +143,28 @@ test('Console automation uses an existing burner balance even if a gateway route
   assert.equal(state.stats.gatewaySpent, 0);
   assert.equal(state.stats.claims, 0);
   assert.equal(state.latestInference.mode, 'Automatic');
+  assert.equal(state.latestInference.cost, 0.97);
   await runner.step('inference');
   assert.equal(runner.view('live').stats.spent, 0.1);
   await runner.step('inference');
   assert.equal(runner.view('live').inferenceRun.status, 'Balance too low');
   assert.equal(runner.view('live').inferenceRun.active, false);
+});
+
+test('an unsupported runtime pauses signed inference while claims stay enabled', async t => {
+  const { runner } = fixture(t, {
+    preflight: async () => ({ wait: 60_000, message: 'Waiting for faucet.' }),
+    runInference: async () => assert.fail('An unsupported runtime must not submit inference'),
+  });
+  const state = { status: 'update_required', spec: 1014043, nextCheck: Date.now() + 60_000 };
+  runner.testnetRuntime = { state, check: async () => state };
+  runner.createBurner();
+  runner.startWorkflows('both', { route: 'direct', drain: true, useWalletBalance: true });
+  await until(() => runner.view('live').inferenceRun.status === 'Runtime update required');
+  const run = runner.view('live');
+  assert.equal(run.inferenceRun.active, true);
+  assert.equal(run.claimRun.active, true);
+  assert.equal(run.inferenceRun.issueCode, 'RUNTIME_INCOMPATIBLE');
 });
 
 test('a spend refusal pauses new claims until direct inference settles, then claims can resume', async t => {

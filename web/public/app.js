@@ -140,7 +140,8 @@ function renderInference(workflow) {
   text('inference-status', workflow?.message ?? 'Every request shows its route, output and settlement status here.');
   el('inference-status').classList.toggle('bad', workflow?.phase === 'Needs attention');
   text('inference-metadata', workflow ? [workflow.phase, workflow.mode, routeLabels[workflow.route], workflow.minerLabel, workflow.model,
-    'Cap ' + workflow.cost + ' test FLOP', workflow.spent === undefined ? null : 'Settled ' + workflow.spent + ' test FLOP',
+    workflow.cost == null ? 'Sizing from balance' : 'Escrow ' + flopNumber.format(workflow.cost) + ' test FLOP',
+    workflow.spent === undefined ? null : 'Settled ' + workflow.spent + ' test FLOP',
     workflow.updatedAt ? time.format(workflow.updatedAt) : null].filter(Boolean).join(' · ') : '');
   show('inference-output-panel', !!workflow?.output);
   text('inference-output', workflow?.output ?? '');
@@ -177,8 +178,9 @@ const statusHelp = {
   'Checking finality': 'The app is checking whether the existing claim’s transfer is final on testnet. It keeps the same signed request while it waits.',
   'Verifying miner and running inference': 'The app checks the burner balance and miner, then submits a session if it can proceed. The Inference tab shows the latest session step.',
   'Waiting for funds': 'The finalized burner balance is too low for the next session. With claims enabled, inference will check again when more funds arrive.',
-  'Finding a miner': 'The app is checking the published list and choosing a miner within your session ceiling.',
-  'Waiting for a miner': 'No eligible miner was ready. The app will retry after a pause and keep the same spending ceiling.',
+  'Finding a miner': 'The app checks current miner terms and the finalized burner balance.',
+  'Waiting for a miner': 'No eligible miner was ready. The app will refresh its checks and try again.',
+  'Runtime update required': 'The installed SDK cannot sign on the current Testnet runtime. Install a compatible FLOP Console update. Claims and balance checks can continue.',
   'Checking miner settlement': 'The app is checking the original channel. It can choose a replacement after a confirmed settlement or refund.',
   'Balance too low': 'Inference stopped because the finalized burner balance could not cover another session at this cap. After funding the burner, you can start inference again.',
   'Waiting for testnet': 'The miner or a testnet service is temporarily unreachable. Inference stays enabled and will retry the check.',
@@ -240,6 +242,10 @@ function render() {
   text('power-status', connected ? powerMessages[power.status] : 'Reconnect to the launcher to change this setting.');
   el('power-status').classList.toggle('bad', connected && power.status === 'failed');
   const state = snapshot.live;
+  const network = snapshot.testnetRuntime;
+  text('testnet-runtime', network?.status === 'supported' ? `Testnet runtime ${network.spec} · SDK ${network.sdkVersion}`
+    : network?.status === 'update_required' ? `Testnet runtime ${network.spec} · FLOP Console update required`
+    : network?.status === 'unavailable' ? 'Runtime check unavailable · retrying' : 'Checking Testnet runtime…');
   renderProgress(state);
   renderInference(state.latestInference);
   show('verify-claim-form', !!(state.pending && state.tx));
@@ -264,9 +270,10 @@ function render() {
   renderWorkflow('burner-inference', 'Inference', inference, needsRecovery ? 'Start inference to check the original channel before spending again.'
     : !laptopWallet ? 'Select the laptop burner to run inference.'
     : state.gatewayPending && !inference.active ? 'Check the saved gateway receipt in Inference.'
-    : inference.active && state.latestInference?.minerLabel ? state.latestInference.minerLabel + ' · ' + state.latestInference.cost + ' FLOP escrow'
+    : inference.active && state.latestInference?.minerLabel ? state.latestInference.minerLabel + ' · ' +
+      (state.latestInference.cost == null ? 'Sizing from balance' : flopNumber.format(state.latestInference.cost) + ' FLOP escrow')
     : state.minerSelection === 'pinned' && state.inference ? state.inference.model + ' · Selected miner'
-    : 'Automatic miner selection · ' + el('cost').value + ' FLOP ceiling per session');
+    : 'Automatic miner selection · uses available burner balance');
   const lastPaid = state.lastPaidMiner;
   text('last-paid-miner', lastPaid ? `Last paid · ${lastPaid.label} · ${flopNumber.format(lastPaid.spent)} FLOP · ${time.format(lastPaid.at)}` : '');
   if (state.gatewayPending) el('route').value = 'gateway';
@@ -284,7 +291,7 @@ function render() {
     : !laptopWallet
       ? 'Select the laptop burner in Console to run inference.'
       : el('route').value === 'direct'
-        ? state.minerSelection === 'pinned' ? 'Saved direct miner · ' + state.inference?.model : 'The app chooses a direct miner within your session ceiling.'
+        ? state.minerSelection === 'pinned' ? 'Saved direct miner · ' + state.inference?.model : 'Automation sizes escrow from the burner balance and current miner terms.'
       : state.gatewayModel
         ? 'Saved gateway model · ' + state.gatewayModel
         : 'The gateway requires a testnet key. New keys can be requested after a finalized grant when enrollment is open.';
@@ -394,6 +401,7 @@ el('copy-diagnostics').onclick = async () => {
   const { runtime, live } = snapshot ?? {};
   const workflow = live?.latestInference;
   const balance = snapshot?.walletBalance;
+  const network = snapshot?.testnetRuntime;
   const report = [
     'FLOP Console · Testnet diagnostics',
     'Time: ' + new Date().toISOString(),
@@ -403,6 +411,9 @@ el('copy-diagnostics').onclick = async () => {
       ...(flow.due ? [label + ' next check: ' + new Date(flow.due).toISOString()] : []),
     ])),
     ...(runtime ? ['Laptop: ' + runtime.platform + ' · Node ' + runtime.node] : []),
+    ...(network ? ['Testnet runtime check: ' + (network.spec ?? 'unknown') + ' · SDK ' + network.sdkVersion + ' · ' + network.status,
+      ...(network.checkedAt ? ['Runtime checked: ' + new Date(network.checkedAt).toISOString()] : []),
+      ...(network.issue ? [network.issue] : [])] : []),
     'Dashboard connection: ' + (connectionIssue || 'connected'),
     ...(lastContact ? ['Last dashboard reply: ' + new Date(lastContact).toISOString()] : []),
     ...(snapshot?.power?.supported ? ['Windows awake request: ' + snapshot.power.status + (snapshot.power.enabled ? ' (enabled)' : ' (disabled)') +
@@ -417,7 +428,7 @@ el('copy-diagnostics').onclick = async () => {
     ...(live ? ['Current run totals: ' + live.stats.received + ' FLOP claimed · ' + live.stats.inferences +
       ' settled inference sessions · ' + live.stats.spent + ' FLOP spent from burner · ' + (live.stats.gatewaySpent ?? 0) + ' gateway FLOP used'] : []),
     ...(live?.options ? ['Inference settings: ' + routeLabels[live.options.route] + ' · ' +
-      live.options.cost + ' FLOP ceiling per session' + (live.options.drain ? ' · using the available balance' : '') +
+      (live.options.useWalletBalance ? 'maximum affordable escrow' : live.options.cost + ' FLOP ceiling per session') +
       (live.options.route === 'direct' ? ' · ' + live.options.selection : '')] : []),
     ...(live?.gatewayPending ? ['Gateway recovery: saved receipt pending'] : []),
     ...(live?.inferenceHold ? ['Direct miner recovery: channel ' + live.inferenceHold] : []),
@@ -427,7 +438,7 @@ el('copy-diagnostics').onclick = async () => {
     ...(live?.steps ?? []).map(step => step.label + ' · ' + stepLabels[step.state] + (step.detail ? ' · ' + step.detail : '')),
     ...(workflow ? [
       '', 'Inference workflow (UTC)',
-      [workflow.mode, routeLabels[workflow.route], workflow.model, 'Cap ' + workflow.cost + ' test FLOP'].filter(Boolean).join(' · '),
+      [workflow.mode, routeLabels[workflow.route], workflow.model, workflow.cost == null ? 'Sizing from balance' : 'Escrow ' + workflow.cost + ' test FLOP'].filter(Boolean).join(' · '),
       ...(workflow.miner ? ['Miner: ' + (workflow.minerLabel ?? '') + ' · ' + workflow.miner] : []),
       ...(workflow.id ? ['Request ID: ' + workflow.id] : []),
       ...(workflow.channel ? ['Channel: ' + workflow.channel] : []),
@@ -490,8 +501,8 @@ function renderMinerChoice(locked) {
   const stamp = value => value ? time.format(value) : 'Unknown';
   const ceiling = el('cost').valueAsNumber;
   const suggestion = entry.minimum === null ? 'Published minimum unknown. Confirm the terms with the operator before selecting.'
-    : entry.minimum > ceiling ? 'Published minimum exceeds your ceiling.'
-    : 'Suggested escrow ' + Math.min(ceiling, Math.max(0.02, entry.minimum)) + ' test FLOP. Your ceiling is ' + ceiling + '.';
+    : entry.minimum > ceiling ? 'The minimum exceeds your manual request ceiling. Automation sizes the session from the burner balance.'
+    : 'Automation sizes the session from the burner balance. Manual ceiling ' + ceiling + ' test FLOP.';
   text('miner-suggestion', [suggestion, entry.terms].filter(Boolean).join(' '));
   el('miner-source').href = entry.source;
   const facts = [
@@ -692,12 +703,7 @@ function startWorkflow(target) {
     el('resume-inference').focus();
     return;
   }
-  if (needsInference && !el('settings').checkValidity()) {
-    selectTab('inference');
-    el('settings').reportValidity();
-    return;
-  }
-  void act(() => api('start', { target, options: { cost: el('cost').valueAsNumber } }))();
+  void act(() => api('start', { target }))();
 }
 
 function toggleWorkflow(target, active) {

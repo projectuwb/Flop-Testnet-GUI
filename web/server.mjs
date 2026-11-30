@@ -11,6 +11,7 @@ import { Automation } from './automation.mjs';
 import { BACKUP_MAX_BYTES } from './wallet-backup.mjs';
 import { WindowsAwake } from './windows-awake.mjs';
 import { WalletBalance } from './wallet-balance.mjs';
+import { TestnetRuntime } from './testnet-runtime.mjs';
 
 const exec = promisify(execFile);
 const random = () => randomBytes(32).toString('base64url');
@@ -68,7 +69,9 @@ export function createDashboard({
   directory = join(homedir(), '.flop-dashboard'),
   port = 8765, automation = new Automation(directory),
   mobileOrigin = null, awake = new WindowsAwake(), walletBalance = new WalletBalance(),
+  testnetRuntime = new TestnetRuntime(),
 } = {}) {
+  automation.testnetRuntime = testnetRuntime;
   const desktop = random();
   const local = `http://127.0.0.1:${port}`;
   const sessions = new Map();
@@ -172,6 +175,7 @@ export function createDashboard({
       return response(res, 200, {
         desktop: admin, hasBurner: admin && automation.hasBurner(),
         runtime: { node: process.versions.node, platform: process.platform },
+        testnetRuntime: testnetRuntime.state,
         walletBalance: walletBalance.view(automation.address, automation.balanceRevision),
         power: { supported: awake.supported, enabled: automation.keepAwake, status: awake.status, changedAt: powerChangedAt },
         live: automation.view('live'),
@@ -253,7 +257,7 @@ export function createDashboard({
         if (body.target !== undefined && !['claims', 'inference', 'both'].includes(body.target)) throw new Error('Unknown workflow.');
         if (path.endsWith('/start')) {
           const { infer, cap, cost, budget } = body.options ?? {};
-          if (body.target) automation.startWorkflows(body.target, { route: 'direct', cost, drain: true });
+          if (body.target) automation.startWorkflows(body.target, { route: 'direct', useWalletBalance: true, drain: true });
           else automation.start('live', { infer, route: 'direct', cap, cost, budget });
         } else if (!body.target || body.target === 'both') automation.stop('live');
         else automation.stopWorkflow(body.target === 'claims' ? 'live' : 'inference');
@@ -279,7 +283,7 @@ export function createDashboard({
       awake.setWanted(false);
     });
   }
-  return { server, desktopUrl: local + '/#access=' + desktop, automation };
+  return { server, desktopUrl: local + '/#access=' + desktop, automation, testnetRuntime };
 }
 
 function openBrowser(url) {
@@ -293,10 +297,11 @@ function openBrowser(url) {
 
 export function startDashboard() {
   const port = Number(process.env.FLOP_DASHBOARD_PORT || 8765);
-  const { server, desktopUrl, automation } = createDashboard({
+  const { server, desktopUrl, automation, testnetRuntime } = createDashboard({
     port, directory: process.env.FLOP_DASHBOARD_HOME,
   });
   server.listen(port, '127.0.0.1', () => {
+    void testnetRuntime.check();
     if (process.argv.includes('--no-open')) console.log(desktopUrl);
     else {
       console.log('FLOP Console is running. Keep this launcher window open. You can minimize it.');
@@ -307,6 +312,9 @@ export function startDashboard() {
     console.error(error.code === 'EADDRINUSE' ? 'The dashboard port is in use. Check for another running copy.' : error.message);
     process.exitCode = 1;
   });
+  const runtimeTimer = setInterval(() => void testnetRuntime.check(), 60_000);
+  runtimeTimer.unref();
+  server.on('close', () => clearInterval(runtimeTimer));
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, () => {
       automation.stop('live');

@@ -7,7 +7,8 @@ import { readFinalizedGrant } from './claim-proof.mjs';
 import { readPaidInference } from './claim-conditions.mjs';
 import { checkPublicMinerHost, MinerDirectory, minerCost } from './miner-directory.mjs';
 import { readMinerSettlement } from './miner-settlement.mjs';
-import { flopMicros, MICROS_PER_FLOP } from './inference-budget.mjs';
+import { flopMicros, flopRaw, MICROS_PER_FLOP } from './inference-budget.mjs';
+import { createBalanceReader } from './wallet-balance.mjs';
 import { decryptBackup, encryptBackup } from './wallet-backup.mjs';
 import {
   accountBytes, burnerAddress, challenge, preflight, signClaim, submitClaim,
@@ -27,9 +28,10 @@ const TESTNET_STEPS = {
 const emptyRun = () => ({ active: false, busy: false, status: 'Stopped', steps: {} });
 const publicRun = ({ active, busy, status, issue, issueCode, due }) => ({ active, busy, status, issue, issueCode, due });
 const credentialId = key => createHash('sha256').update(key).digest('hex');
+const readBalance = createBalanceReader();
 
 export class Automation {
-  constructor(directory, upstream = { preflight, submitClaim, runInference, readFinalizedGrant, readPaidInference, checkPublicMinerHost, readMinerSettlement },
+  constructor(directory, upstream = { preflight, submitClaim, runInference, readFinalizedGrant, readPaidInference, checkPublicMinerHost, readMinerSettlement, readBalance },
     gateway = createGateway(), miners = new MinerDirectory()) {
     mkdirSync(directory, { mode: 0o700, recursive: true });
     this.directory = directory;
@@ -417,7 +419,8 @@ export class Automation {
       mode, busy, active, status, stats: this.stats, issue, issueCode, started, due,
       claimRun: publicRun(claimRun),
       inferenceRun: publicRun(inferenceRun),
-      options: options && { cap: options.cap, cost: options.cost, budget: options.budget, route: options.route, manual: options.manual, drain: options.drain, selection: options.selection },
+      options: options && { cap: options.cap, cost: options.cost, budget: options.budget, route: options.route, manual: options.manual,
+        drain: options.drain, selection: options.selection, useWalletBalance: options.useWalletBalance },
       total, events, wallet,
       latestInference: lastInference && lastInference.address === wallet?.address ? lastInference : null,
       lastFaucetCheck, lastClaimCheck,
@@ -466,7 +469,7 @@ export class Automation {
       this.schedule('live', 0);
     }
     if (startInference) {
-      if (!settings.resume) this.db.live.inferenceCeiling = settings.cost;
+      if (!settings.resume && !settings.useWalletBalance) this.db.live.inferenceCeiling = settings.cost;
       Object.assign(inferenceRun, emptyRun(), { active: true, status: 'Starting', started: Date.now(),
         sessions: 0, gatewayChecks: 0, minerRefunds: 0, reservedMicros: 0, issue: null, issueCode: null, inferenceStartedAt: null, options: settings });
       this.record('live', 'info', settings.resume ? 'Checking saved gateway receipt.' : settings.manual
@@ -483,6 +486,7 @@ export class Automation {
     const resume = options.resume === true;
     const drain = options.drain === true && !manual;
     const route = options.route ?? (this.db.live.inference ? 'direct' : 'gateway');
+    const useWalletBalance = route === 'direct' && drain && options.useWalletBalance === true;
     const selection = this.db.live.minerSelection ?? 'auto';
     if (!['gateway', 'direct'].includes(route)) throw new Error('Choose a supported inference route.');
     if (this.db.live.wallet.kind !== 'laptop') throw new Error('Select the laptop burner before starting inference.');
@@ -505,7 +509,7 @@ export class Automation {
         cap < 1 || cap > 100 || budgetMicros < costMicros || budget > 100)) {
       throw new Error('Use 1–100 sessions and a budget between the per-session cap and 100 test FLOP.');
     }
-    return { cap, cost, budget, costMicros, budgetMicros, route, manual, resume, drain, selection, prompt: options.prompt };
+    return { cap, cost, budget, costMicros, budgetMicros, route, manual, resume, drain, selection, useWalletBalance, prompt: options.prompt };
   }
 
   stop(mode) {
@@ -551,11 +555,20 @@ export class Automation {
         const version = /Unsupported runtime spec version (\d+)/i.exec(description)?.[1];
         description = 'FLOP updated the testnet' + (version ? ' to runtime ' + version : '') +
           '. Install a FLOP Console update with a compatible SDK to resume signed inference.';
+        void this.testnetRuntime?.check(true);
       }
       if (run.options?.prompt) description = description.replaceAll(run.options.prompt, '[manual prompt omitted]');
       const firstReport = run.issue !== description;
       run.issue = description;
       run.issueCode = error.code ?? null;
+      if (mode === 'inference' && run.active && !run.options.manual && error.code === 'RUNTIME_INCOMPATIBLE' && !this.claim.inference) {
+        run.status = 'Runtime update required';
+        this.traceInference(run, 'Waiting', description, { code: error.code });
+        this.report('inference', 'waiting', description, error.code);
+        if (firstReport) this.record('live', 'error', description);
+        this.schedule('inference', RETRY_STATUS_MAX);
+        return;
+      }
       if (mode === 'inference' && run.active && !run.options.manual && run.options.route === 'direct' &&
           this.claim.inference && this.upstream.readMinerSettlement && !error.refunded && !error.path) {
         this.traceInference(run, 'Checking settlement', description, { code: run.issueCode });
@@ -610,6 +623,19 @@ export class Automation {
     const { route, resume, manual, drain, cap, costMicros, budgetMicros } = run.options;
     if (resume || claim.gatewayRequest) return this.reconcileGateway(run, claim);
     if (claim.inference) return this.reconcileMiner(run, claim);
+    if (route === 'direct' && !manual && this.testnetRuntime?.state.status === 'update_required') {
+      const runtime = await this.testnetRuntime.check();
+      if (runtime.status === 'update_required') {
+        const message = `FLOP Testnet runtime ${runtime.spec} requires a newer compatible SDK. Inference will recheck automatically.`;
+        run.status = 'Runtime update required';
+        run.issue = message;
+        run.issueCode = 'RUNTIME_INCOMPATIBLE';
+        this.report('inference', 'waiting', message, run.issueCode);
+        this.schedule('inference', Math.max(1000, runtime.nextCheck - Date.now()));
+        return;
+      }
+      if (!run.active) return;
+    }
     if (!drain && (run.sessions >= cap || run.reservedMicros + costMicros > budgetMicros)) {
       this.stopWorkflow('inference', 'Completed');
       return;
@@ -626,9 +652,13 @@ export class Automation {
       if (await this.tryMiners(run, claim) || !run.active) return;
     } else {
       const settings = this.db.live.inference;
+      if (run.options.useWalletBalance && settings.directoryMiner) await this.miners.refresh();
+      if (!run.active) return;
       const entry = this.miners.entries.find(miner => miner.miner === settings.miner && miner.endpoint === settings.endpoint && miner.model === settings.model);
-      if (entry?.minimum > run.options.cost) throw new TestnetError('MINER_CAP_TOO_LOW', 'The selected miner’s published minimum exceeds the session ceiling.');
-      const cost = entry ? minerCost(entry, run.options.cost) ?? run.options.cost : run.options.cost;
+      if (!run.options.useWalletBalance && entry?.minimum > run.options.cost) {
+        throw new TestnetError('MINER_CAP_TOO_LOW', 'The selected miner’s published minimum exceeds the manual session ceiling.');
+      }
+      const cost = run.options.useWalletBalance ? null : run.options.cost;
       if (await this.infer(run, claim, entry ?? settings, cost) || !run.active) return;
     }
     if (!this.runs.live.active) {
@@ -642,14 +672,24 @@ export class Automation {
   async tryMiners(run, claim) {
     run.status = 'Finding a miner';
     await this.miners.refresh();
-    const ceiling = run.options.cost;
-    const shortlist = () => this.miners.candidateList(ceiling, claim.provenMiners, claim.preferredMiner, this.address);
+    const ceiling = run.options.useWalletBalance ? Infinity : run.options.cost;
+    const balance = run.options.useWalletBalance && this.upstream.readBalance
+      ? BigInt(await this.upstream.readBalance(this.address).catch(() => {
+        throw new TestnetError('INFERENCE_RPC_UNREACHABLE', 'Could not read the finalized balance to choose a miner.');
+      })) : null;
+    const ranked = () => this.miners.candidateList(ceiling, claim.provenMiners, claim.preferredMiner, this.address);
+    const shortlist = () => ranked().filter(entry => balance === null || flopRaw(entry.minimum) < balance);
     await Promise.all(shortlist().slice(0, 3).map(entry => this.miners.chainStatus(entry)));
-    let insufficient = false;
+    const entries = shortlist();
+    const lowest = entries.reduce((cheapest, entry) => !cheapest || entry.minimum < cheapest.minimum ? entry : cheapest, null);
+    const candidates = entries.slice(0, 3);
+    const alternative = candidates.includes(lowest) ? entries[3] : lowest;
+    if (alternative) candidates.push(alternative);
+    let insufficient = !entries.length && ranked().length > 0;
     let lastFailure;
-    for (const entry of shortlist().slice(0, 4)) {
+    for (const entry of candidates) {
       if (!run.active) return true;
-      const cost = minerCost(entry, ceiling);
+      const cost = run.options.useWalletBalance ? null : minerCost(entry, ceiling);
       if (!run.options.drain && run.reservedMicros + flopMicros(cost) > run.options.budgetMicros) {
         this.stopWorkflow('inference', 'Completed');
         return true;
@@ -680,6 +720,11 @@ export class Automation {
     }
     if (insufficient) {
       if (run.options.manual) throw new TestnetError('INFERENCE_FUNDS_LOW', 'The finalized burner balance cannot cover the next available session and fees.');
+      if (!entries.length) {
+        run.issue = 'The finalized burner balance cannot cover the lowest available miner minimum and fees.';
+        this.traceInference(run, 'Waiting for funds', run.issue);
+        this.report('inference', 'waiting', run.issue);
+      }
       return false;
     }
     const minimum = Math.min(...this.miners.entries.flatMap(entry => entry.minimum === null ? [] : [entry.minimum]));
@@ -687,7 +732,8 @@ export class Automation {
       ? `No miner was ready. Last check on ${lastFailure}`
       : Number.isFinite(minimum) && minimum > ceiling
         ? `The lowest published miner minimum is ${minimum} test FLOP. Your session ceiling is ${ceiling}. Waiting for an eligible miner.`
-      : 'No listed miner is available with a published minimum within this session ceiling.';
+      : run.options.useWalletBalance ? 'No listed miner with a published minimum is ready. The app will check again.'
+        : 'No listed miner is available with a published minimum within this session ceiling.';
     run.issue = message;
     this.traceInference(run, 'Waiting for a miner', message, { code: run.issueCode ?? 'MINER_NONE_READY' });
     this.report('inference', 'waiting', message);
@@ -934,7 +980,6 @@ export class Automation {
 
   async infer(run, claim, miner, cost) {
     const { prompt } = run.options;
-    const costMicros = flopMicros(cost);
     const minerLabel = miner.label ?? new URL(miner.endpoint).hostname;
     run.status = 'Verifying miner and running inference';
     this.traceInference(run, 'Checking readiness', `Checking ${minerLabel} and the finalized burner balance.`, {
@@ -944,7 +989,7 @@ export class Automation {
     const key = this.readBurner();
     if (burnerAddress(key) !== this.address) throw new Error('The selected burner does not match the local key.');
     const result = await this.upstream.runInference(miner, key, {
-      cost, prompt, index: run.sessions,
+      cost, prompt, index: run.sessions, useWalletBalance: run.options.useWalletBalance,
       waitForFunds: run.options.selection === 'auto' || !run.options.manual,
       checkEndpoint: miner.operator ? this.upstream.checkPublicMinerHost : undefined,
       onReachable: miner.operator ? () => this.miners.reachable(miner) : undefined,
@@ -952,10 +997,11 @@ export class Automation {
       prepare: async intent => {
         if (!run.active) throw new Error('The runner stopped before escrow was submitted.');
         claim.inference = { intent };
-        claim.grantRemaining = Math.max(0, flopMicros(claim.grantRemaining ?? 0) - costMicros) / MICROS_PER_FLOP;
-        run.reservedMicros += costMicros;
+        const escrow = intent.escrow == null ? cost : Number(intent.escrow) / 1e18;
+        claim.grantRemaining = Math.max(0, (claim.grantRemaining ?? 0) - escrow);
+        run.reservedMicros += Math.ceil(escrow * MICROS_PER_FLOP);
         this.save();
-        this.traceInference(run, 'Submitting', 'Escrow intent saved. Waiting for the miner to accept the channel.', { channel: intent.channelId });
+        this.traceInference(run, 'Submitting', 'Escrow intent saved. Waiting for the miner to accept the channel.', { channel: intent.channelId, cost: escrow });
         this.report('inference', 'working', 'Opened the durable request. Waiting for verified output.');
       },
       verify: async (receipt, settlement, output) => {
@@ -969,7 +1015,7 @@ export class Automation {
     });
     if (result?.needsFunds) {
       const message = 'The finalized burner balance cannot cover the next session and fees.' +
-        (this.runs.live.active ? ' Waiting for funds.' : ' Add test FLOP or lower the session cap before starting again.');
+        (this.runs.live.active ? ' Waiting for funds.' : ' Add test FLOP before starting again.');
       run.issue = message;
       this.traceInference(run, 'Waiting for funds', message);
       this.report('inference', 'waiting', message);

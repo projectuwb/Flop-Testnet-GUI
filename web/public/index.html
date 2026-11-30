@@ -34,6 +34,7 @@
         <div class="section-top">
           <div><h2 id="runner-title">Runner</h2><p>Run claims and burner inference independently or together.</p></div>
         </div>
+        <p id="testnet-runtime" class="hint" role="status"></p>
         <div id="live-info">
           <p id="wallet-status">Choose a wallet to claim test FLOP.</p>
           <div class="buttons">
@@ -203,7 +204,7 @@
           </label>
           <p id="route-help" class="hint"></p>
           <form id="settings" autocomplete="off">
-            <label>Test FLOP ceiling per session<input id="cost" type="number" min="0.000001" max="10" step="0.000001" value="0.1" required></label>
+            <label>Manual request ceiling · test FLOP<input id="cost" type="number" min="0.000001" max="10" step="0.000001" value="0.1" required></label>
           </form>
           <div class="buttons">
             <button id="check-inference" class="secondary" type="button" disabled>Check route readiness</button>

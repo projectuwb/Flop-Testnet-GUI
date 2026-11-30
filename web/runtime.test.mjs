@@ -6,6 +6,8 @@ import test from 'node:test';
 import { prepareDependencies } from './launch-windows.mjs';
 import { createBalanceReader, WalletBalance } from './wallet-balance.mjs';
 import { GENESIS } from './testnet.mjs';
+import { availableEscrow } from './inference-budget.mjs';
+import { readRuntime, TestnetRuntime } from './testnet-runtime.mjs';
 
 test('fresh extracted folders share the dependencies, even after the old folder is deleted', t => {
   const root = mkdtempSync(join(tmpdir(), 'flop-runtime-'));
@@ -65,6 +67,32 @@ test('wallet balance avoids repeat reads, displays confirmed zero, and preserves
 test('the released SDK admits the current testnet runtime', async () => {
   const { SUPPORTED_SPEC_VERSIONS } = await import('@flop-labs/sdk');
   assert.ok(SUPPORTED_SPEC_VERSIONS.includes(1014042));
+});
+
+test('runtime monitor checks finalized metadata and caches the SDK compatibility decision for 24 hours', async () => {
+  const head = '0x' + 'a'.repeat(64);
+  const calls = [];
+  const fetcher = async (_, options) => {
+    const { id, method, params } = JSON.parse(options.body);
+    calls.push(method);
+    if (method === 'state_getRuntimeVersion') assert.deepEqual(params, [head]);
+    const result = { chain_getBlockHash: GENESIS, chain_getFinalizedHead: head,
+      state_getRuntimeVersion: { specName: 'flop-testnet', specVersion: 1014043 } }[method];
+    return Response.json({ id, result });
+  };
+  const runtime = new TestnetRuntime(() => readRuntime(fetcher), async () => [1014042]);
+  const state = await runtime.check();
+  assert.equal(state.status, 'update_required');
+  assert.equal(state.nextCheck - state.checkedAt, 86_400_000);
+  assert.deepEqual(await runtime.check(), state);
+  assert.equal(calls.length, 3);
+});
+
+test('automatic escrow uses the spendable remainder and skips a miner when it cannot meet its minimum', async () => {
+  const fee = async amount => amount > 900n ? 10n : 8n;
+  assert.equal(await availableEscrow(1000n, 20n, 900n, fee, 11n), 959n);
+  assert.equal(await availableEscrow(1000n, 20n, 960n, fee, 11n), 0n);
+  assert.equal(await availableEscrow(50n, 20n, 40n, fee, 11n), 0n);
 });
 
 test('the read-only wallet balance uses the finalized block and verifies the chain', async () => {
