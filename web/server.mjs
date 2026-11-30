@@ -190,6 +190,8 @@ export function createDashboard({
     switch (path) {
       case '/api/check-faucet':
         return response(res, 200, await automation.checkFaucet());
+      case '/api/verify-claim':
+        return response(res, 200, await automation.verifySavedClaim(body.height));
       case '/api/check-inference':
         return response(res, 200, await automation.checkInference(body.route));
       case '/api/export-wallet':

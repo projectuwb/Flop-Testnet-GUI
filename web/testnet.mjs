@@ -4,7 +4,6 @@ export const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec479
 export const RPC = 'https://testnet.flop.network/';
 export const FAUCET = 'https://faucet.flop.network';
 export const CLAIM_PATH = '/v1/testnet/agent-claims';
-export const COOLDOWN = 86_400_000;
 const STATUS_FALLBACK = 300_000;
 const MIN_CAP_RECHECK = 60_000;
 const ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -72,6 +71,16 @@ export class TestnetError extends Error {
     super(message);
     this.code = code;
   }
+}
+
+function wholeNumber(value) {
+  if (typeof value === 'string' && /^\d{1,16}$/.test(value)) value = Number(value);
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function cooldownMs(value) {
+  const seconds = wholeNumber(value);
+  return seconds !== undefined && seconds <= Number.MAX_SAFE_INTEGER / 1000 ? seconds * 1000 : undefined;
 }
 
 export async function requestJson(service, url, { body, headers, timeout = 15_000, fetcher = fetch } = {}) {
@@ -179,8 +188,11 @@ export async function preflight(reconciling = false, report = () => {}, fetcher 
       message: messages[faucet.status] ?? 'FLOP is currently reporting the faucet closed to new claims.',
     };
   }
-  if (faucet.agent.grantFlop !== 10) throw new TestnetError('FAUCET_GRANT_UNVERIFIED', 'The faucet reported an unexpected testnet grant amount.');
-  return { grant: faucet.agent.grantFlop };
+  const grant = wholeNumber(faucet.agent.grantFlop);
+  if (!grant) throw new TestnetError('FAUCET_GRANT_UNVERIFIED', 'FLOP did not report a valid positive grant amount in the current testnet limits.');
+  const cooldown = cooldownMs(faucet.agent.cooldownSeconds);
+  if (cooldown === undefined) throw new TestnetError('FAUCET_COOLDOWN_UNVERIFIED', 'FLOP did not report a valid claim cooldown in the current testnet limits.');
+  return { grant, cooldown };
 }
 
 function retryDelay(response, data) {
@@ -202,8 +214,9 @@ export async function submitClaim({ address, nonce, signature }, fetcher = fetch
   const status = String(data.status ?? '').toLowerCase();
   const reason = typeof data.reason === 'string' && /^[a-z0-9_-]{1,64}$/i.test(data.reason) ? data.reason : '';
   const delay = retryDelay(response, data);
-  if (response.ok && data.success === true && tx && status === 'finalized' && data.amount === 10) {
-    return { stage: 'finalized', tx, grant: data.amount };
+  const grant = wholeNumber(data.amount);
+  if (response.ok && data.success === true && tx && status === 'finalized' && grant) {
+    return { stage: 'finalized', tx, grant, cooldown: cooldownMs(data.cooldownSeconds) };
   }
   if (response.status >= 400 && response.status < 500 && !tx && ['nonce_reused', 'transfer_failed'].includes(reason)) {
     return { stage: 'refused', code: reason, message: `Faucet declined this claim (HTTP ${response.status}, ${reason}).` };

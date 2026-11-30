@@ -118,7 +118,7 @@ function events(items) {
     label.textContent = event.message;
     if (event.tx) {
       const link = document.createElement('a');
-      link.href = 'https://testnet.flopscan.io/extrinsic/' + encodeURIComponent(event.tx);
+      link.href = 'https://testnet.flopscan.io/transactions/' + encodeURIComponent(event.tx);
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
       link.textContent = 'View transaction';
@@ -153,6 +153,11 @@ function render() {
   el('power-status').classList.toggle('bad', connected && power.status === 'failed');
   const state = snapshot.live;
   renderProgress(state);
+  show('verify-claim-form', !!(state.pending && state.tx));
+  show('verify-claim-hint', state.active);
+  for (const id of ['claim-block', 'verify-claim']) {
+    el(id).disabled = !connected || manualCheckBusy || state.active || state.busy;
+  }
   const stats = lifetime ? state.total : state.stats;
   text('status', state.status);
   el('status').className = 'badge ' + (state.issue ? 'bad' : state.approval ? 'warn' : state.active ? 'good' : '');
@@ -327,6 +332,10 @@ async function manualCheck(path, body) {
 }
 el('check-faucet').onclick = () => void manualCheck('check-faucet', {});
 el('check-inference').onclick = () => void manualCheck('check-inference', { route: snapshot?.live.options?.route ?? el('route').value });
+el('verify-claim-form').onsubmit = event => {
+  event.preventDefault();
+  void manualCheck('verify-claim', { height: el('claim-block').valueAsNumber });
+};
 el('run-stats').onclick = () => { lifetime = false; render(); };
 el('total-stats').onclick = () => { lifetime = true; render(); };
 el('settings').onsubmit = event => event.preventDefault();

@@ -87,6 +87,8 @@ summary { cursor: pointer; color: var(--muted); font-size: .86rem; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 12px; }
 .progress { margin-top: 18px; }
 .readonly-checks { margin-top: 14px; }
+#verify-claim-form { align-items: flex-end; }
+#claim-block { max-width: 180px; }
 #steps { list-style: none; margin: 15px 0 0; padding: 0; }
 #steps li { display: grid; grid-template-columns: 9px minmax(130px, 1fr) minmax(0, 3fr); align-items: baseline; gap: 10px; border-top: 1px solid var(--edge); padding: 10px 0; font-size: .86rem; }
 .step-dot { display: inline-block; height: 8px; width: 8px; border-radius: 99px; background: #63718d; }

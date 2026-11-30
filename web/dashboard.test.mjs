@@ -237,6 +237,58 @@ test('a full faucet schedules the announced capacity time and honours a longer r
   assert.equal(availability.reason, 'daily_cap_reached');
 });
 
+test('new claims read the advertised grant amount and cooldown instead of fixed values', async () => {
+  const availability = await preflight(false, () => {}, async url => {
+    if (url.endsWith('/chain')) return Response.json({ network: 'testnet', genesisHash: GENESIS });
+    if (url.includes('testnet.flop.network')) return Response.json({ result: GENESIS });
+    return Response.json({
+      network: 'testnet', faucet: { status: 'open', agent: { claimPath: CLAIM_PATH, grantFlop: 1, cooldownSeconds: 7200 } },
+    });
+  });
+  assert.deepEqual(availability, { grant: 1, cooldown: 7_200_000 });
+});
+
+test('a one-FLOP finalized receipt recovers an older saved claim without minting a new nonce', async t => {
+  const request = { address: burnerAddress(makeKey()), nonce: '45', signature: 'fixture-signature', submitted: true, grant: 10 };
+  const { runner } = fixture(t, {
+    preflight: async reconciling => reconciling ? {} : { grant: 1, cooldown: 7_200_000 },
+    submitClaim: async saved => submitClaim(saved, async (_, options) => {
+      assert.deepEqual(JSON.parse(options.body), { address: request.address, nonce: request.nonce, signature: request.signature });
+      return Response.json({ success: true, amount: 1, txHash: TX, status: 'finalized' });
+    }),
+  });
+  runner.wallet(request.address);
+  runner.claim.request = request;
+  runner.start('live');
+  await until(() => runner.view('live').status === 'Cooling down');
+  assert.equal(runner.view('live').stats.received, 1);
+  assert.equal(runner.view('live').total.claims, 1);
+  assert.equal(runner.claim.request, undefined);
+  runner.claim.next = 0;
+  await runner.step('live');
+  assert.equal(runner.claim.next, runner.claim.grantConfirmedAt + 7_200_000);
+});
+
+test('saving a finalized block proof credits the pending claim once', async t => {
+  const confirmedAt = Date.now();
+  const { runner } = fixture(t, {
+    readFinalizedGrant: async (request, height) => {
+      assert.equal(request.tx, TX);
+      if (height !== 1234) throw new TestnetError('CLAIM_TX_NOT_IN_BLOCK', 'Wrong block.');
+      return { tx: TX, grant: 1, confirmedAt };
+    },
+  });
+  runner.createBurner();
+  runner.claim.request = { address: runner.address, nonce: '45', signature: 'fixture', tx: TX, submitted: true };
+  await assert.rejects(runner.verifySavedClaim(1233), /Wrong block/);
+  assert.equal(runner.view('live').pending, true);
+  await runner.verifySavedClaim(1234);
+  assert.equal(runner.view('live').stats.received, 1);
+  assert.equal(runner.view('live').total.claims, 1);
+  assert.equal(runner.view('live').pending, false);
+  await assert.rejects(runner.verifySavedClaim(1234), /no saved claim/);
+});
+
 test('the signed claim response exposes an included transfer and backs off an upstream error', async () => {
   const request = { address: 'fixture-address', nonce: '45', signature: 'fixture-signature' };
   const included = await submitClaim(request, async (_, options) => {

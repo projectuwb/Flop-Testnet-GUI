@@ -137,6 +137,11 @@
         <button id="check-faucet" class="secondary" type="button" disabled>Check faucet now</button>
         <button id="check-inference" class="secondary" type="button" disabled>Check inference readiness</button>
       </div>
+      <form id="verify-claim-form" class="buttons readonly-checks" hidden>
+        <label>Saved claim’s block number<input id="claim-block" type="number" min="1" step="1" required></label>
+        <button id="verify-claim" class="secondary" type="submit">Verify saved claim</button>
+        <span id="verify-claim-hint" class="hint" hidden>Stop the runner to verify this claim by block number.</span>
+      </form>
       <p id="manual-check-result" class="hint" role="status" hidden></p>
       <ol id="steps" aria-live="polite"></ol>
       <textarea id="diagnostics" rows="6" aria-label="Copyable diagnostics" readonly hidden></textarea>

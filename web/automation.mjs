@@ -3,9 +3,10 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { join } from 'node:path';
 import { inferenceSettings, probeMiner, runInference } from './inference.mjs';
 import { createGateway, gatewayCredential } from './gateway.mjs';
+import { readFinalizedGrant } from './claim-proof.mjs';
 import { decryptBackup, encryptBackup } from './wallet-backup.mjs';
 import {
-  accountBytes, burnerAddress, challenge, COOLDOWN, preflight, signClaim, submitClaim,
+  accountBytes, burnerAddress, challenge, preflight, signClaim, submitClaim,
   TestnetError, temporaryTestnetError, validateMobileSignature,
 } from './testnet.mjs';
 
@@ -21,7 +22,7 @@ const TESTNET_STEPS = {
 const credentialId = key => createHash('sha256').update(key).digest('hex');
 
 export class Automation {
-  constructor(directory, upstream = { preflight, submitClaim, runInference }, gateway = createGateway()) {
+  constructor(directory, upstream = { preflight, submitClaim, runInference, readFinalizedGrant }, gateway = createGateway()) {
     mkdirSync(directory, { mode: 0o700, recursive: true });
     this.directory = directory;
     this.file = join(directory, 'dashboard.json');
@@ -251,6 +252,42 @@ export class Automation {
       : { message: `Faucet is open and reports a ${availability.grant} test FLOP grant. Wallet eligibility is checked when claiming.` };
   }
 
+  async verifySavedClaim(height) {
+    const run = this.runs.live;
+    if (run.active || run.busy) throw new Error('Stop the runner before verifying a saved claim block.');
+    const claim = this.claim;
+    const request = claim?.request;
+    if (!request?.submitted || !request.tx) throw new Error('There is no saved claim transaction to verify.');
+    run.busy = true;
+    try {
+      const result = await this.upstream.readFinalizedGrant(request, height);
+      if (this.claim?.request !== request) throw new Error('The pending claim changed during verification.');
+      this.completeClaim(run, claim, request, result, 'Finalized testnet block confirmed');
+      return { message: `Verified ${result.grant} test FLOP in finalized block ${height}. The pending claim is now recorded.` };
+    } finally {
+      run.busy = false;
+    }
+  }
+
+  completeClaim(run, claim, request, result, source) {
+    const { tx, grant } = result;
+    run.pendingChecks = 0;
+    delete claim.request;
+    claim.grantConfirmedAt = result.confirmedAt ?? Date.now();
+    const cooldown = result.cooldown ?? request.cooldown;
+    claim.next = cooldown === undefined ? Date.now() + RETRY_STATUS_MAX : claim.grantConfirmedAt + cooldown;
+    claim.grantRemaining = grant;
+    this.balanceRevision++;
+    run.issue = null;
+    run.issueCode = null;
+    run.status = run.active ? 'Cooling down' : 'Stopped';
+    this.report('claim', 'done', 'Faucet accepted the signed claim.');
+    const detail = `${source} a grant of ${grant} test FLOP.`;
+    this.report('finality', 'done', detail);
+    this.record('live', 'success', detail, s => { s.claims++; s.received += grant; }, tx);
+    this.schedule('live', run.options?.infer ? 0 : Math.max(0, claim.next - Date.now()));
+  }
+
   async checkInference(route) {
     if (route === 'direct') {
       const settings = this.db.live.inference;
@@ -447,9 +484,22 @@ export class Automation {
       this.schedule('live', availability.wait);
       return;
     }
+    if (!claim.request && claim.grantConfirmedAt && Number.isSafeInteger(availability.cooldown)) {
+      const next = claim.grantConfirmedAt + availability.cooldown;
+      if (next > Date.now()) {
+        claim.next = next;
+        this.save();
+        run.status = 'Cooling down';
+        run.issue = null;
+        run.issueCode = null;
+        this.report('claim', 'waiting', 'Waiting for the cooldown in FLOP’s current claim settings.');
+        this.schedule('live', next - Date.now());
+        return;
+      }
+    }
     if (!claim.request) {
       const nonce = String(Math.max(Date.now(), Number(claim.lastNonce ?? 0) + 1));
-      claim.request = { address: this.address, nonce, grant: availability.grant };
+      claim.request = { address: this.address, nonce, grant: availability.grant, cooldown: availability.cooldown };
       claim.lastNonce = nonce;
       this.save();
     }
@@ -479,20 +529,7 @@ export class Automation {
     const result = await this.upstream.submitClaim(request);
     if (result.tx) request.tx = result.tx;
     if (result.stage === 'finalized') {
-      run.pendingChecks = 0;
-      const tx = request.tx;
-      const grant = result.grant ?? (Number.isInteger(request.grant) ? request.grant : 0);
-      delete claim.request;
-      claim.next = Date.now() + COOLDOWN;
-      claim.grantRemaining = grant;
-      this.balanceRevision++;
-      run.issue = null;
-      run.issueCode = null;
-      run.status = 'Cooling down';
-      this.report('claim', 'done', 'Faucet accepted the signed claim.');
-      this.report('finality', 'done', `Faucet reported a finalized grant of ${grant} test FLOP.`);
-      this.record('live', 'success', 'Faucet reported a finalized grant.', s => { s.claims++; s.received += grant; }, tx);
-      this.schedule('live', run.options?.infer ? 0 : COOLDOWN);
+      this.completeClaim(run, claim, request, result, 'Faucet reported a finalized');
       return;
     }
     if (result.stage === 'pending' || resuming) {
