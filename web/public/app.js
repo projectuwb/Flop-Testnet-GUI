@@ -156,16 +156,64 @@ function renderInference(workflow) {
     const when = document.createElement('time');
     when.dateTime = new Date(step.at).toISOString();
     when.textContent = time.format(step.at);
-    item.append(label, detail, when);
+    item.append(label, ' · ', detail, ' · ', when);
     return item;
   }));
 }
 
-function renderWorkflow(id, flow, idleDetail = '') {
+const statusHelp = {
+  'Stopped': 'This workflow is off. Use its Start button to resume.',
+  'Starting': 'The workflow is starting its first check.',
+  'Stopping': 'The app is finishing the current operation. It will keep any pending request for recovery.',
+  'Cooling down': 'FLOP has set a wait before this wallet can claim again. Claims are still enabled and will resume at the next check. Inference can run during the wait.',
+  'Waiting for quota': 'FLOP’s claim quota is temporarily full. The app will check again when the faucet’s retry time arrives.',
+  'Waiting for qualifying spend': 'FLOP requires an eligible payment from this wallet before a refill. The app checks for a finalized payment before sending a new claim.',
+  'Waiting for faucet': 'The faucet is unavailable or is closed to new claims. The app is waiting before its next status check.',
+  'Waiting to check claim': 'The app has saved the signed claim. It will retry the check with the original request when the faucet or RPC is reachable.',
+  'Verifying faucet': 'The app is checking the testnet identity and current faucet rules before requesting funds.',
+  'Awaiting wallet': 'Open SubWallet and approve the signature to submit this claim.',
+  'Submitting claim': 'The signed request is on its way to the faucet. The wallet balance updates after the grant is finalized.',
+  'Checking finality': 'The app is checking whether the existing claim’s transfer is final on testnet. It keeps the same signed request while it waits.',
+  'Verifying miner and running inference': 'The app checks the burner balance and miner, then submits a session if it can proceed. The Inference tab shows the latest session step.',
+  'Waiting for funds': 'The finalized burner balance is too low for the next session. With claims enabled, inference will check again when more funds arrive.',
+  'Balance too low': 'Inference stopped because the finalized burner balance could not cover another session at this cap. After funding the burner, you can start inference again.',
+  'Waiting for testnet': 'The miner or a testnet service is temporarily unreachable. Inference stays enabled and will retry the check.',
+  'Checking inference gateway': 'The app is checking the gateway and the testnet key’s allowance and model access.',
+  'Waiting for gateway': 'The gateway is temporarily unavailable. Check the detail below for the service response.',
+  'Waiting for gateway enrollment': 'The gateway is reachable and new testnet keys are currently unavailable. An existing testnet gateway key can be used once the service is ready.',
+  'Running gateway inference': 'The app sent the prompt using the gateway key’s allowance.',
+  'Checking gateway receipt': 'The app is checking settlement for the saved gateway request by its original ID.',
+  'Completed': 'This inference run reached its end. The workflow and statistics show the recorded result.',
+  'Needs attention': 'This workflow stopped after an issue. Check the detail below and copy diagnostics from Console if you need help.',
+};
+
+let openStatusHelp;
+
+function renderStatusHelp(label, flow) {
+  text('status-help-title', label + ' · ' + flow.status);
+  text('status-help-description', statusHelp[flow.status] ?? 'See Run progress for the latest step.');
+  text('status-help-detail', flow.issue ?? '');
+  show('status-help-detail', !!flow.issue);
+  text('status-help-next', flow.due ? 'Next check ' + time.format(flow.due) : '');
+  show('status-help-next', !!flow.due);
+}
+
+for (const [id, label, key] of [['claims', 'Claims', 'claimRun'], ['burner-inference', 'Inference', 'inferenceRun']]) {
+  el(id + '-info').onclick = () => {
+    openStatusHelp = id;
+    renderStatusHelp(label, snapshot.live[key]);
+    el('status-help').showModal();
+  };
+}
+el('status-help').onclose = () => { openStatusHelp = undefined; };
+
+function renderWorkflow(id, label, flow, idleDetail = '') {
   text(id + '-status', flow.status);
+  el(id + '-info').disabled = false;
   el(id + '-status').className = 'badge ' + (flow.status === 'Needs attention' ? 'bad' : flow.issue ? 'warn' : flow.active ? 'good' : '');
   text(id + '-detail', flow.issue || idleDetail);
   text(id + '-next', flow.due && flow.due > Date.now() + 2_000 ? 'Next check ' + time.format(flow.due) : '');
+  if (openStatusHelp === id) renderStatusHelp(label, flow);
 }
 
 function render() {
@@ -207,8 +255,8 @@ function render() {
   const laptopWallet = state.wallet?.kind === 'laptop';
   const inferenceLocked = !connected || busy || inference.active || inference.busy;
   const needsRecovery = !inference.active && state.inferenceHold;
-  renderWorkflow('claims', claims, state.pending && !claims.active ? 'A signed claim is saved for recovery.' : '');
-  renderWorkflow('burner-inference', inference, needsRecovery ? 'Review the saved channel before spending again.'
+  renderWorkflow('claims', 'Claims', claims, state.pending && !claims.active ? 'A signed claim is saved for recovery.' : '');
+  renderWorkflow('burner-inference', 'Inference', inference, needsRecovery ? 'Review the saved channel before spending again.'
     : !laptopWallet ? 'Select the laptop burner to run inference.'
     : state.gatewayPending && !inference.active ? 'Check the saved gateway receipt in Inference.'
     : state.inference ? state.inference.model + ' · ' + (inference.active ? state.options.cost : el('cost').value) + ' FLOP cap per session'

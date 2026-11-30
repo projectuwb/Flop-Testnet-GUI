@@ -76,13 +76,13 @@
         </div>
         <div class="workflow-controls">
           <section class="workflow-control" aria-labelledby="claims-label">
-            <div class="section-top"><h3 id="claims-label">Claims</h3><span id="claims-status" class="badge">Stopped</span></div>
+            <div class="section-top"><h3 id="claims-label">Claims</h3><div class="status-controls"><span id="claims-status" class="badge">Stopped</span><button id="claims-info" class="secondary status-info" type="button" aria-label="Explain claims status" aria-haspopup="dialog" disabled>ⓘ</button></div></div>
             <p id="claims-detail" class="hint" role="status"></p>
             <p id="claims-next" class="hint"></p>
             <button id="toggle-claims" class="secondary" type="button" disabled>Start claims</button>
           </section>
           <section class="workflow-control" aria-labelledby="burner-inference-label">
-            <div class="section-top"><h3 id="burner-inference-label">Burner inference</h3><span id="burner-inference-status" class="badge">Stopped</span></div>
+            <div class="section-top"><h3 id="burner-inference-label">Burner inference</h3><div class="status-controls"><span id="burner-inference-status" class="badge">Stopped</span><button id="burner-inference-info" class="secondary status-info" type="button" aria-label="Explain inference status" aria-haspopup="dialog" disabled>ⓘ</button></div></div>
             <p id="burner-inference-detail" class="hint" role="status"></p>
             <p id="burner-inference-next" class="hint"></p>
             <button id="toggle-inference" class="secondary" type="button" disabled>Start inference</button>
@@ -170,6 +170,8 @@
           </details>
           <details id="miner-details" hidden>
             <summary>Configure independent miner</summary>
+            <p class="hint miner-help">Copy the testnet address, public HTTPS session URL and exact model slug from the same operator listing. Set the session cap to cover the operator’s stated minimum, then select <strong>Check route readiness</strong> after saving.</p>
+            <p class="hint miner-help"><a href="https://docs.flop.network/docs/send-to-specific-miner" target="_blank" rel="noopener noreferrer">FLOP direct miner guide</a> · <a href="https://github.com/flop-labs/network/issues/1884" target="_blank" rel="noopener noreferrer">Testnet operator listings</a></p>
             <form id="miner-settings" autocomplete="off">
               <label>Miner’s testnet SS58 address<input id="miner" required></label>
               <label>Public HTTPS session URL<input id="endpoint" type="url" placeholder="https://…" required></label>
@@ -223,5 +225,12 @@
       </section>
     </div>
   </main>
+  <dialog id="status-help" aria-labelledby="status-help-title" aria-describedby="status-help-description">
+    <h2 id="status-help-title"></h2>
+    <p id="status-help-description"></p>
+    <p id="status-help-detail" class="hint" hidden></p>
+    <p id="status-help-next" class="hint" hidden></p>
+    <form method="dialog"><button class="secondary">Close</button></form>
+  </dialog>
 </body>
 </html>
