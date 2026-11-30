@@ -147,6 +147,14 @@ summary { cursor: pointer; color: var(--muted); font-size: .86rem; }
 #manual-prompt { width: 100%; font: inherit; color: #edf1fa; background: #0d1420; border: 1px solid var(--edge); border-radius: 8px; padding: 10px; }
 .miner-help { margin-top: 9px; }
 .miner-help a { color: var(--accent); }
+#miner-picker { margin-top: 18px; }
+#miner-picker h3 { margin: 0; font-size: 1rem; }
+#miner-picker .section-top { align-items: center; flex-wrap: wrap; }
+#miner-picker label, #miner-choice-detail { margin-top: 9px; }
+#miner-picker a { color: var(--accent); font-size: .82rem; }
+#miner-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 10px; margin-block: 10px; font-size: .82rem; }
+#miner-facts dt { color: var(--muted); }
+#miner-facts dd { margin: 0; overflow-wrap: anywhere; }
 #catalog-models, #inference-steps { padding-left: 1.25rem; }
 #catalog-models li, #inference-steps li { color: var(--muted); font-size: .86rem; overflow-wrap: anywhere; margin: 6px 0; }
 #inference-output-panel { margin-top: 18px; }

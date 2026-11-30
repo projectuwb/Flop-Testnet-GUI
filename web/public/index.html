@@ -85,6 +85,7 @@
             <div class="section-top"><h3 id="burner-inference-label">Burner inference</h3><div class="status-controls"><span id="burner-inference-status" class="badge">Stopped</span><button id="burner-inference-info" class="secondary status-info" type="button" aria-label="Explain inference status" aria-haspopup="dialog" disabled>ⓘ</button></div></div>
             <p id="burner-inference-detail" class="hint" role="status"></p>
             <p id="burner-inference-next" class="hint"></p>
+            <p id="last-paid-miner" class="hint"></p>
             <button id="toggle-inference" class="secondary" type="button" disabled>Start inference</button>
           </section>
         </div>
@@ -160,6 +161,21 @@
             <div><h2 id="inference-title">Inference</h2><p>Set the per-session cap and choose a route for manual requests.</p></div>
           </div>
           <p id="inference-block" class="alert warn"></p>
+          <section id="miner-picker" aria-labelledby="miner-picker-title" hidden>
+            <div class="section-top"><h3 id="miner-picker-title">Direct miners</h3><button id="refresh-miners" class="secondary" type="button" disabled>Refresh miners</button></div>
+            <p id="miner-directory-status" class="hint" role="status"></p>
+            <label>Miner selection<select id="miner-choice" disabled><option value="auto">Automatic (recommended)</option></select></label>
+            <div id="miner-choice-detail" hidden>
+              <dl id="miner-facts"></dl>
+              <p id="miner-suggestion" class="hint"></p>
+              <a id="miner-source" target="_blank" rel="noopener noreferrer">Operator listing</a>
+            </div>
+            <div class="buttons readonly-checks" id="miner-picker-actions">
+              <button id="check-listed-miner" class="secondary" type="button" disabled>Check selected miner</button>
+              <button id="use-listed-miner" class="secondary" type="button" disabled>Use selected miner</button>
+            </div>
+            <p id="listed-miner-result" class="hint" role="status" hidden></p>
+          </section>
           <details id="gateway-details" hidden>
             <summary>Use an existing testnet gateway key</summary>
             <form id="gateway-settings" autocomplete="off">
@@ -169,7 +185,7 @@
             </form>
           </details>
           <details id="miner-details" hidden>
-            <summary>Configure independent miner</summary>
+            <summary>Enter a miner manually</summary>
             <p class="hint miner-help">Copy the testnet address, public HTTPS session URL and exact model slug from the same operator listing. Set the session cap to cover the operator’s stated minimum, then select <strong>Check route readiness</strong> after saving.</p>
             <p class="hint miner-help"><a href="https://docs.flop.network/docs/send-to-specific-miner" target="_blank" rel="noopener noreferrer">FLOP direct miner guide</a> · <a href="https://github.com/flop-labs/network/issues/1884" target="_blank" rel="noopener noreferrer">Testnet operator listings</a></p>
             <form id="miner-settings" autocomplete="off">
@@ -187,7 +203,7 @@
           </label>
           <p id="route-help" class="hint"></p>
           <form id="settings" autocomplete="off">
-            <label>Test FLOP cap per session<input id="cost" type="number" min="0.000001" max="10" step="0.000001" value="0.1" required></label>
+            <label>Test FLOP ceiling per session<input id="cost" type="number" min="0.000001" max="10" step="0.000001" value="0.1" required></label>
           </form>
           <div class="buttons">
             <button id="check-inference" class="secondary" type="button" disabled>Check route readiness</button>

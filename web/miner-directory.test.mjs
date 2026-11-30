@@ -1,0 +1,125 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+import test from 'node:test';
+import { Automation } from './automation.mjs';
+import { MinerDirectory, minerCost, parseOperatorListings } from './miner-directory.mjs';
+import { verifyMinerSettlement } from './miner-settlement.mjs';
+import { TestnetError } from './testnet.mjs';
+
+const transaction = '0x' + 'a'.repeat(64);
+const channel = '0x' + 'b'.repeat(64);
+
+function published(comments) {
+  return '<script type="application/json" data-target="react-app.embeddedData">' + JSON.stringify({ comments }) + '</script>';
+}
+
+function operatorComment(body, login = 'frederik-maker') {
+  return { body, author: { login }, url: 'https://github.com/flop-labs/network/issues/1884#issuecomment-1', createdAt: new Date().toISOString() };
+}
+
+test('refresh adds known operator rows and ignores unrelated accounts and endpoints', async () => {
+  const directory = new MinerDirectory();
+  assert.equal(directory.entries.length, 69);
+  const [first, second] = directory.entries;
+  const row = entry => `| \`${entry.miner}\` | \`${entry.endpoint}\` | ${entry.model} |`;
+  const fromOperator = operatorComment('Open for direct sessions. The minimum is now 0.03 FLOP per turn.\n' +
+    [row(first), row({ ...second, endpoint: 'https://edge-99.f.tensormesh.app' }),
+      row({ ...first, endpoint: 'https://example.org' })].join('\n'));
+  const fromStranger = operatorComment('The minimum is 0.01 FLOP per turn.\n' + row(second), 'somebody-else');
+  const data = published([fromOperator, fromStranger]);
+  assert.deepEqual(parseOperatorListings(data).map(entry => [entry.label, entry.minimum]), [['edge-01', 0.03], ['edge-99', 0.03]]);
+  const fromNetwork = new MinerDirectory(async () => new Response(data));
+  await fromNetwork.refresh(true);
+  assert.equal(fromNetwork.entries.length, 2);
+  assert.ok(fromNetwork.checkedAt);
+  assert.equal(minerCost(fromNetwork.entries[0], 0.02), null);
+  assert.equal(minerCost(fromNetwork.entries[0], 0.1), 0.03);
+  assert.equal(minerCost({ minimum: null }, 0.1), null);
+  const offline = new MinerDirectory(async () => new Response('', { status: 503 }));
+  await offline.refresh();
+  assert.equal(offline.entries.length, 69);
+  assert.match(offline.issue, /Using the last loaded list/);
+});
+
+async function until(predicate) {
+  for (let attempt = 0; attempt < 150; attempt++) {
+    if (predicate()) return;
+    await pause(10);
+  }
+  assert.fail('The expected workflow state was not reached.');
+}
+
+function runnerFixture(t, upstream) {
+  const directory = mkdtempSync(join(tmpdir(), 'flop-miner-picker-'));
+  const miners = new MinerDirectory(async () => new Response('', { status: 503 }));
+  miners.entries = miners.entries.slice(0, 3);
+  const runner = new Automation(directory, upstream, undefined, miners);
+  runner.createBurner();
+  t.after(() => { runner.stop('live'); rmSync(directory, { recursive: true, force: true }); });
+  return runner;
+}
+
+test('automatic mode rotates after a pre-submission failure and reuses the paid miner within the ceiling', async t => {
+  const tried = [];
+  const runner = runnerFixture(t, { runInference: async (entry, _key, { cost, prepare }) => {
+    tried.push([entry.label, cost]);
+    if (entry.label === 'edge-01') throw new TestnetError('MINER_UNREACHABLE', 'Miner is offline.');
+    await prepare({ channelId: channel, miner: entry.miner });
+    return { minerPaid: 0.01, spent: 0.01, tx: transaction, output: 'Verified reply.' };
+  } });
+  assert.equal(runner.view('live').minerSelection, 'auto');
+  runner.startWorkflows('inference', { route: 'direct', drain: true, cost: 0.015 });
+  await until(() => runner.view('live').stats.inferences === 1);
+  assert.deepEqual(tried, [['edge-01', 0.015], ['edge-02', 0.015]]);
+  const list = await runner.minerDirectory();
+  assert.ok(list.miners.find(miner => miner.label === 'edge-02').lastSuccess);
+  assert.equal(runner.view('live').latestInference.minerLabel, 'edge-02');
+  await runner.step('inference');
+  assert.deepEqual(tried.at(-1), ['edge-02', 0.015]);
+});
+
+test('an uncertain channel blocks rotation until the original refund is finalized', async t => {
+  const tried = [];
+  let refunded = false;
+  const runner = runnerFixture(t, {
+    runInference: async (entry, _key, { prepare }) => {
+      tried.push(entry.label);
+      await prepare({ channelId: channel, miner: entry.miner, model: entry.model });
+      if (tried.length === 1) throw new Error('Connection lost after submission.');
+      return { spent: 0.01, minerPaid: 0.005, tx: transaction };
+    },
+    readMinerSettlement: async intent => {
+      assert.equal(intent.channelId, channel);
+      return refunded ? { refunded: true, tx: transaction } : null;
+    },
+  });
+  runner.startWorkflows('inference', { route: 'direct', drain: true });
+  await until(() => runner.view('live').inferenceRun.status === 'Checking miner settlement' && !runner.view('live').busy);
+  await runner.step('inference');
+  assert.deepEqual(tried, ['edge-01']);
+  assert.equal(runner.view('live').inferenceHold, channel);
+  refunded = true;
+  await runner.step('inference');
+  await until(() => runner.view('live').stats.inferences === 1);
+  assert.deepEqual(tried, ['edge-01', 'edge-02']);
+});
+
+test('a recovery payment must match the original channel in a finalized block', async () => {
+  const phase = { isApplyExtrinsic: true, asApplyExtrinsic: { toNumber: () => 0 } };
+  const event = { section: 'computeChannel', method: 'Settled',
+    data: [{ toHex: () => channel }, '8500000000000000', '1000000000000000'] };
+  const api = {
+    rpc: { chain: {
+      getFinalizedHead: async () => 'hash', getHeader: async () => ({ number: { toNumber: () => 10 } }),
+      getBlockHash: async () => 'hash', getBlock: async () => ({ block: { extrinsics: [{ hash: { toHex: () => transaction } }] } }),
+    } },
+    query: { system: { events: { at: async () => [{ phase, event }] } } },
+  };
+  assert.equal(await verifyMinerSettlement(api, channel, 11, '10000000000000000'), null);
+  assert.equal(await verifyMinerSettlement(api, transaction, 9, '10000000000000000'), null);
+  assert.deepEqual(await verifyMinerSettlement(api, channel, 9, '10000000000000000'),
+    { spent: 0.0095, minerPaid: 0.0085, channel, tx: transaction });
+});

@@ -193,7 +193,9 @@ export function createDashboard({
       case '/api/verify-claim':
         return response(res, 200, await automation.verifySavedClaim(body.height));
       case '/api/check-inference':
-        return response(res, 200, await automation.checkInference(body.route));
+        return response(res, 200, await automation.checkInference(body.route, body.miner, body.cost));
+      case '/api/miners':
+        return response(res, 200, await automation.minerDirectory(body.refresh === true));
       case '/api/gateway-catalog':
         return response(res, 200, await automation.gatewayCatalog());
       case '/api/manual-inference':
@@ -238,6 +240,9 @@ export function createDashboard({
       case '/api/inference':
         if (!admin) return response(res, 403, { error: 'Configure the miner on the laptop.' });
         automation.configureInference(body);
+        break;
+      case '/api/inference-ceiling':
+        automation.setInferenceCeiling(body.cost);
         break;
       case '/api/approve':
         await automation.approve(body);

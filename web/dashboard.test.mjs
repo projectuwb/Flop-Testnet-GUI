@@ -132,7 +132,6 @@ test('Console automation uses an existing burner balance even if a gateway route
     method: 'POST', headers: { Authorization: 'Bearer ' + token, Origin: desktop.origin, 'Content-Type': 'application/json' },
     body: JSON.stringify({ target: 'inference', options: { route: 'gateway' } }),
   });
-  assert.equal((await start()).status, 400);
   assert.equal(runner.view('live').active, false);
   runner.configureInference({ miner: burnerAddress(makeKey()), endpoint: 'https://example.org', model: 'mining/model' });
   assert.equal((await start()).status, 200);

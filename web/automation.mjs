@@ -5,6 +5,8 @@ import { inferenceSettings, probeMiner, runInference } from './inference.mjs';
 import { createGateway, gatewayCredential } from './gateway.mjs';
 import { readFinalizedGrant } from './claim-proof.mjs';
 import { readPaidInference } from './claim-conditions.mjs';
+import { checkPublicMinerHost, MinerDirectory, minerCost } from './miner-directory.mjs';
+import { readMinerSettlement } from './miner-settlement.mjs';
 import { flopMicros, MICROS_PER_FLOP } from './inference-budget.mjs';
 import { decryptBackup, encryptBackup } from './wallet-backup.mjs';
 import {
@@ -27,7 +29,8 @@ const publicRun = ({ active, busy, status, issue, issueCode, due }) => ({ active
 const credentialId = key => createHash('sha256').update(key).digest('hex');
 
 export class Automation {
-  constructor(directory, upstream = { preflight, submitClaim, runInference, readFinalizedGrant, readPaidInference }, gateway = createGateway()) {
+  constructor(directory, upstream = { preflight, submitClaim, runInference, readFinalizedGrant, readPaidInference, checkPublicMinerHost, readMinerSettlement },
+    gateway = createGateway(), miners = new MinerDirectory()) {
     mkdirSync(directory, { mode: 0o700, recursive: true });
     this.directory = directory;
     this.file = join(directory, 'dashboard.json');
@@ -35,6 +38,7 @@ export class Automation {
     this.gatewayFile = join(directory, 'testnet-gateway.json');
     this.gateway = gateway;
     this.upstream = upstream;
+    this.miners = miners;
     this.balanceRevision = 0;
     this.db = existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : {
       live: { total: emptyStats(), events: [], claims: {} },
@@ -251,7 +255,31 @@ export class Automation {
 
   configureInference(body) {
     if (this.runs.inference.active || this.runs.inference.busy) throw new Error('Stop inference before changing the miner.');
-    this.db.live.inference = inferenceSettings(body);
+    if (body.selection !== undefined && !['auto', 'pinned'].includes(body.selection)) throw new Error('Choose automatic selection or a specific miner.');
+    if (body.selection !== 'auto') {
+      const settings = inferenceSettings(body);
+      const entry = this.miners.entries.find(miner => miner.miner === settings.miner && miner.endpoint === settings.endpoint && miner.model === settings.model);
+      this.db.live.inference = { ...settings, ...(entry ? { directoryMiner: true } : {}) };
+    }
+    this.db.live.minerSelection = body.selection ?? 'pinned';
+    this.save();
+  }
+
+  async minerDirectory(refresh = false) {
+    if (refresh) {
+      await this.miners.refresh(true);
+      const selected = this.miners.candidateList(10, this.claim?.provenMiners, this.claim?.preferredMiner, this.address).slice(0, 4);
+      await Promise.all(selected.map(entry => this.miners.chainStatus(entry)));
+    }
+    return this.miners.view(this.claim?.provenMiners);
+  }
+
+  setInferenceCeiling(value) {
+    const run = this.runs.inference;
+    if (run.active || run.busy) throw new Error('Stop inference before changing the session ceiling.');
+    const micros = flopMicros(value);
+    if (!Number.isSafeInteger(micros) || micros < 1 || micros > 10 * MICROS_PER_FLOP) throw new Error('Enter a valid test FLOP ceiling.');
+    this.db.live.inferenceCeiling = micros / MICROS_PER_FLOP;
     this.save();
   }
 
@@ -302,11 +330,25 @@ export class Automation {
     if (this.runs.inference.active && this.runs.inference.status === 'Waiting for funds') this.schedule('inference', 0);
   }
 
-  async checkInference(route) {
+  async checkInference(route, miner, cost) {
     if (route === 'direct') {
-      const settings = this.db.live.inference;
-      if (!settings) return { message: 'Configure a direct miner to check its session endpoint.' };
-      const status = await probeMiner(settings);
+      let settings = this.db.live.inference;
+      if (miner || this.db.live.minerSelection !== 'pinned') {
+        const candidates = this.miners.candidateList(cost ?? 0.1, this.claim?.provenMiners, this.claim?.preferredMiner, this.address);
+        settings = miner ? this.miners.entries.find(entry => entry.miner === miner) : candidates[0];
+      }
+      if (!settings) return { message: 'No miner matches the current session ceiling. Refresh the list or select a miner.' };
+      const listed = settings.operator || settings.directoryMiner;
+      let status;
+      try {
+        if (listed) await this.upstream.checkPublicMinerHost?.(settings.endpoint);
+        status = await (this.upstream.probeMiner ?? probeMiner)(settings);
+        if (listed) this.miners.reachable(settings);
+      } catch (error) {
+        if (listed) this.miners.unreachable(settings);
+        throw error;
+      }
+      if (listed) await this.miners.chainStatus(settings);
       return { message: `Miner session endpoint responded (HTTP ${status}). The direct route verifies model, calibration and balance before spending.` };
     }
     if (route !== 'gateway') throw new Error('Choose a supported inference route.');
@@ -375,7 +417,7 @@ export class Automation {
       mode, busy, active, status, stats: this.stats, issue, issueCode, started, due,
       claimRun: publicRun(claimRun),
       inferenceRun: publicRun(inferenceRun),
-      options: options && { cap: options.cap, cost: options.cost, budget: options.budget, route: options.route, manual: options.manual, drain: options.drain },
+      options: options && { cap: options.cap, cost: options.cost, budget: options.budget, route: options.route, manual: options.manual, drain: options.drain, selection: options.selection },
       total, events, wallet,
       latestInference: lastInference && lastInference.address === wallet?.address ? lastInference : null,
       lastFaucetCheck, lastClaimCheck,
@@ -385,6 +427,10 @@ export class Automation {
         id, label, state: 'waiting', ...steps?.[id],
       })),
       inference: mode === 'live' ? this.db.live.inference : null,
+      minerSelection: this.db.live.minerSelection ?? 'auto',
+      minerDirectoryIssue: this.miners.issue ?? null,
+      inferenceCeiling: this.db.live.inferenceCeiling ?? 0.1,
+      lastPaidMiner: claim?.lastPaidMiner ?? null,
       inferenceHold: claim?.inference?.intent.channelId ?? null,
       approval: mode === 'live' && claimRun.active && claimRun.status === 'Awaiting wallet' && request && !request.signature
         ? { address: request.address, nonce: request.nonce, message: challenge(request.address, request.nonce) }
@@ -420,8 +466,9 @@ export class Automation {
       this.schedule('live', 0);
     }
     if (startInference) {
+      if (!settings.resume) this.db.live.inferenceCeiling = settings.cost;
       Object.assign(inferenceRun, emptyRun(), { active: true, status: 'Starting', started: Date.now(),
-        sessions: 0, gatewayChecks: 0, reservedMicros: 0, issue: null, issueCode: null, inferenceStartedAt: null, options: settings });
+        sessions: 0, gatewayChecks: 0, minerRefunds: 0, reservedMicros: 0, issue: null, issueCode: null, inferenceStartedAt: null, options: settings });
       this.record('live', 'info', settings.resume ? 'Checking saved gateway receipt.' : settings.manual
         ? 'Manual inference requested.' : 'Burner inference automation started.');
       this.schedule('inference', 0);
@@ -436,16 +483,19 @@ export class Automation {
     const resume = options.resume === true;
     const drain = options.drain === true && !manual;
     const route = options.route ?? (this.db.live.inference ? 'direct' : 'gateway');
+    const selection = this.db.live.minerSelection ?? 'auto';
     if (!['gateway', 'direct'].includes(route)) throw new Error('Choose a supported inference route.');
     if (this.db.live.wallet.kind !== 'laptop') throw new Error('Select the laptop burner before starting inference.');
-    if (route === 'direct' && !this.db.live.inference) {
+    if (route === 'direct' && selection === 'pinned' && !this.db.live.inference) {
       throw new Error('Set up a direct miner in Inference before starting burner-funded inference.');
     }
-    if (this.claim.inference) throw new Error('The prior inference channel needs reconciliation before the app can spend again.');
+    if (this.claim.inference && (manual || !this.upstream.readMinerSettlement)) {
+      throw new Error('The prior inference channel needs reconciliation before the app can spend again.');
+    }
     if (!resume && this.claim.gatewayRequest) throw new Error('Use Check saved receipt in Inference to resolve the pending gateway request.');
     const cap = Number(options.cap ?? 1);
-    const costMicros = flopMicros(options.cost ?? 0.1);
-    const budgetMicros = flopMicros(options.budget ?? options.cost ?? 0.1);
+    const costMicros = flopMicros(options.cost ?? this.db.live.inferenceCeiling ?? 0.1);
+    const budgetMicros = flopMicros(options.budget ?? options.cost ?? this.db.live.inferenceCeiling ?? 0.1);
     const cost = costMicros / MICROS_PER_FLOP;
     const budget = budgetMicros / MICROS_PER_FLOP;
     if (!Number.isSafeInteger(costMicros) || costMicros < 1 || cost > 10) {
@@ -455,7 +505,7 @@ export class Automation {
         cap < 1 || cap > 100 || budgetMicros < costMicros || budget > 100)) {
       throw new Error('Use 1–100 sessions and a budget between the per-session cap and 100 test FLOP.');
     }
-    return { cap, cost, budget, costMicros, budgetMicros, route, manual, resume, drain, prompt: options.prompt };
+    return { cap, cost, budget, costMicros, budgetMicros, route, manual, resume, drain, selection, prompt: options.prompt };
   }
 
   stop(mode) {
@@ -501,6 +551,14 @@ export class Automation {
       const firstReport = run.issue !== description;
       run.issue = description;
       run.issueCode = error.code ?? null;
+      if (mode === 'inference' && run.active && !run.options.manual && run.options.route === 'direct' &&
+          this.claim.inference && this.upstream.readMinerSettlement && !error.refunded && !error.path) {
+        this.traceInference(run, 'Checking settlement', description, { code: run.issueCode });
+        this.record('live', 'error', description);
+        run.status = 'Checking miner settlement';
+        this.schedule('inference', RETRY_PENDING);
+        return;
+      }
       if (error.refunded && this.claim?.inference && run.options?.route === 'direct') {
         delete this.claim.inference;
         this.balanceRevision++;
@@ -519,7 +577,7 @@ export class Automation {
         return;
       }
       if (mode === 'inference' && run.active && !run.options.manual && !this.claim.inference && !error.refunded &&
-          (temporaryTestnetError(error.code) || ['MINER_UNREACHABLE', 'INFERENCE_RPC_UNREACHABLE'].includes(error.code))) {
+          (temporaryTestnetError(error.code) || /^(MINER_HTTP_(429|5\d\d)|MINER_UNREACHABLE|INFERENCE_RPC_UNREACHABLE)$/.test(error.code ?? ''))) {
         run.status = 'Waiting for testnet';
         this.traceInference(run, 'Waiting', description, { code: error.code });
         this.report('inference', 'waiting', description, error.code);
@@ -546,6 +604,7 @@ export class Automation {
     const claim = this.claim;
     const { route, resume, manual, drain, cap, costMicros, budgetMicros } = run.options;
     if (resume || claim.gatewayRequest) return this.reconcileGateway(run, claim);
+    if (claim.inference) return this.reconcileMiner(run, claim);
     if (!drain && (run.sessions >= cap || run.reservedMicros + costMicros > budgetMicros)) {
       this.stopWorkflow('inference', 'Completed');
       return;
@@ -558,13 +617,118 @@ export class Automation {
       }
       return this.inferWithGateway(run, claim);
     }
-    if (await this.infer(run, claim) || !run.active) return;
+    if (run.options.selection === 'auto') {
+      if (await this.tryMiners(run, claim) || !run.active) return;
+    } else {
+      const settings = this.db.live.inference;
+      const entry = this.miners.entries.find(miner => miner.miner === settings.miner && miner.endpoint === settings.endpoint && miner.model === settings.model);
+      if (entry?.minimum > run.options.cost) throw new TestnetError('MINER_CAP_TOO_LOW', 'The selected miner’s published minimum exceeds the session ceiling.');
+      const cost = entry ? minerCost(entry, run.options.cost) ?? run.options.cost : run.options.cost;
+      if (await this.infer(run, claim, entry ?? settings, cost) || !run.active) return;
+    }
     if (!this.runs.live.active) {
       this.stopWorkflow('inference', 'Balance too low');
       return;
     }
     run.status = 'Waiting for funds';
     this.schedule('inference', RETRY_PENDING);
+  }
+
+  async tryMiners(run, claim) {
+    run.status = 'Finding a miner';
+    await this.miners.refresh();
+    const ceiling = run.options.cost;
+    const shortlist = () => this.miners.candidateList(ceiling, claim.provenMiners, claim.preferredMiner, this.address);
+    await Promise.all(shortlist().slice(0, 3).map(entry => this.miners.chainStatus(entry)));
+    let insufficient = false;
+    let lastFailure;
+    for (const entry of shortlist().slice(0, 4)) {
+      if (!run.active) return true;
+      const cost = minerCost(entry, ceiling);
+      if (!run.options.drain && run.reservedMicros + flopMicros(cost) > run.options.budgetMicros) {
+        this.stopWorkflow('inference', 'Completed');
+        return true;
+      }
+      try {
+        if (await this.infer(run, claim, entry, cost)) return true;
+        insufficient = true;
+      } catch (error) {
+        const minerFailure = /^MINER_(UNREACHABLE|UNCALIBRATED|MODEL_UNVERIFIED|HTTP_\d+)$/.test(error.code ?? '');
+        if (error.refunded && claim.inference) {
+          delete claim.inference;
+          this.balanceRevision++;
+          this.report('receipt', 'done', 'Testnet confirmed the escrow refund.');
+          run.minerRefunds++;
+        } else if (claim.inference || !minerFailure) throw error;
+        this.miners.failed(entry);
+        if (/^MINER_(HTTP_|UNREACHABLE)/.test(error.code ?? '')) this.miners.unreachable(entry);
+        if (claim.preferredMiner === entry.miner) delete claim.preferredMiner;
+        const message = `${entry.label} · ${error.message}`;
+        lastFailure = message;
+        run.issue = message;
+        run.issueCode = error.code;
+        this.traceInference(run, 'Switching miner', message, { code: error.code, miner: entry.miner, minerLabel: entry.label });
+        this.record('live', 'info', message);
+        if (error.refunded && run.options.manual) throw new TestnetError('MINER_REFUNDED', 'The manual request was refunded. You can try again when ready.');
+        if (run.minerRefunds >= 2) throw new TestnetError('MINER_REFUND_LIMIT', 'Two consecutive sessions needed refunds. Inference paused to avoid repeated testnet fees.');
+      }
+    }
+    if (insufficient) {
+      if (run.options.manual) throw new TestnetError('INFERENCE_FUNDS_LOW', 'The finalized burner balance cannot cover the next available session and fees.');
+      return false;
+    }
+    const message = lastFailure
+      ? `No miner was ready. Last check on ${lastFailure}`
+      : 'No listed miner is available with a published minimum within this session ceiling.';
+    run.issue = message;
+    this.traceInference(run, 'Waiting for a miner', message, { code: run.issueCode ?? 'MINER_NONE_READY' });
+    this.report('inference', 'waiting', message);
+    if (run.options.manual) this.stopWorkflow('inference', 'Needs attention');
+    else {
+      run.status = 'Waiting for a miner';
+      this.schedule('inference', RETRY_STATUS_MAX);
+    }
+    return true;
+  }
+
+  async reconcileMiner(run, claim) {
+    const pending = claim.inference;
+    run.status = 'Checking miner settlement';
+    const last = this.db.live.lastInference;
+    if (!run.inferenceStartedAt && last?.channel === pending.intent.channelId && last.address === this.address) run.inferenceStartedAt = last.startedAt;
+    let result;
+    let detail = 'Waiting for the original channel’s finalized settlement or refund.';
+    try {
+      result = await this.upstream.readMinerSettlement(pending.intent);
+    } catch (error) {
+      detail += ' ' + error.message;
+    }
+    if (!result) {
+      run.issue = detail;
+      this.traceInference(run, 'Checking settlement', detail, { channel: pending.intent.channelId, miner: pending.intent.miner });
+      this.report('receipt', 'waiting', detail);
+      this.schedule('inference', RETRY_PENDING);
+      return;
+    }
+    const entry = this.miners.entries.find(miner => miner.miner === pending.intent.miner);
+    const miner = entry ?? { miner: pending.intent.miner, model: pending.intent.model };
+    if (result.refunded) {
+      delete claim.inference;
+      this.balanceRevision++;
+      run.minerRefunds++;
+      if (entry) this.miners.failed(entry);
+      if (claim.preferredMiner === miner.miner) delete claim.preferredMiner;
+      const message = 'Testnet confirmed the original channel’s escrow refund.';
+      this.report('receipt', 'done', message);
+      this.traceInference(run, 'Refunded', message, { tx: result.tx });
+      this.record('live', 'info', message, undefined, result.tx);
+      if (run.minerRefunds >= 2 || run.options.selection === 'pinned') {
+        throw new TestnetError('MINER_REFUNDED', 'The saved channel was refunded. Check the miner before spending again.');
+      }
+      this.schedule('inference', 0);
+      return;
+    }
+    this.finishMiner(run, claim, miner, result, !!pending.verified);
   }
 
   async liveStep(run) {
@@ -760,16 +924,22 @@ export class Automation {
     return true;
   }
 
-  async infer(run, claim) {
-    const { cost, costMicros, prompt } = run.options;
+  async infer(run, claim, miner, cost) {
+    const { prompt } = run.options;
+    const costMicros = flopMicros(cost);
+    const minerLabel = miner.label ?? new URL(miner.endpoint).hostname;
     run.status = 'Verifying miner and running inference';
-    this.traceInference(run, 'Checking readiness', 'Checking the configured miner and finalized burner balance.', { model: this.db.live.inference.model });
-    this.report('inference', 'working', 'Verifying the configured miner and on-chain testnet balance');
+    this.traceInference(run, 'Checking readiness', `Checking ${minerLabel} and the finalized burner balance.`, {
+      model: miner.model, miner: miner.miner, minerLabel, cost, channel: null, output: null, code: null,
+    });
+    this.report('inference', 'working', `Checking ${minerLabel} and the on-chain testnet balance.`);
     const key = this.readBurner();
     if (burnerAddress(key) !== this.address) throw new Error('The selected burner does not match the local key.');
-    const result = await this.upstream.runInference(this.db.live.inference, key, {
+    const result = await this.upstream.runInference(miner, key, {
       cost, prompt, index: run.sessions,
-      waitForFunds: !run.options.manual,
+      waitForFunds: run.options.selection === 'auto' || !run.options.manual,
+      checkEndpoint: miner.operator ? this.upstream.checkPublicMinerHost : undefined,
+      onReachable: miner.operator ? () => this.miners.reachable(miner) : undefined,
       active: () => run.active,
       prepare: async intent => {
         if (!run.active) throw new Error('The runner stopped before escrow was submitted.');
@@ -801,22 +971,35 @@ export class Automation {
       this.traceInference(run, 'Stopped', 'Runner stopped before the inference request was submitted.');
       return true;
     }
+    this.finishMiner(run, claim, miner, result, true);
+    return true;
+  }
+
+  finishMiner(run, claim, miner, result, verified) {
     delete claim.inference;
     run.issue = null;
     run.issueCode = null;
-    run.sessions++;
+    if (verified) run.sessions++;
+    run.minerRefunds = 0;
     if ((result.minerPaid ?? result.spent) > 0) {
       claim.paidInference = { id: result.channel ?? result.tx, at: Date.now() };
+      if (verified) {
+        claim.provenMiners ??= {};
+        claim.provenMiners[miner.miner] = { at: claim.paidInference.at, tx: result.tx };
+        claim.preferredMiner = miner.miner;
+        claim.lastPaidMiner = { miner: miner.miner, label: miner.label ?? miner.model, at: claim.paidInference.at, tx: result.tx, spent: result.spent };
+      }
       if (claim.condition?.kind === 'spend') this.schedule('live', 0);
     }
     this.balanceRevision++;
     this.report('receipt', 'done', 'Wallet-funded inference settled.');
     this.traceInference(run, 'Settled', 'Testnet confirmed the burner-funded inference settlement.', {
       code: null, spent: result.spent, tx: result.tx,
-      output: typeof result.output === 'string' ? result.output.slice(0, 8192) : null,
+      ...(typeof result.output === 'string' ? { output: result.output.slice(0, 8192) } : {}),
     }, false);
-    this.record('live', 'success', 'Verified inference settled.', s => {
-      s.inferences++;
+    this.record('live', 'success', verified ? `${miner.label ?? miner.model} settled ${result.spent} test FLOP.`
+      : 'Recovered finalized miner payment. Verified output was unavailable.', s => {
+      if (verified) s.inferences++;
       s.spent += result.spent;
     }, result.tx);
     if (run.options.manual && run.active) this.stopWorkflow('inference', 'Completed');
@@ -824,7 +1007,6 @@ export class Automation {
       run.inferenceStartedAt = null;
       this.schedule('inference', 5000);
     }
-    return true;
   }
 
   async inferWithGateway(run, claim) {

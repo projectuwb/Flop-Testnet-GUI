@@ -35,7 +35,7 @@ export async function probeMiner(settings) {
   }
   await probe.body?.cancel();
   if (!probe.ok && ![401, 403].includes(probe.status)) {
-    throw new TestnetError('HTTP_' + probe.status, `The miner’s session endpoint returned HTTP ${probe.status}.`);
+    throw new TestnetError('MINER_HTTP_' + probe.status, `The miner’s session endpoint returned HTTP ${probe.status}.`);
   }
   return probe.status;
 }
@@ -71,7 +71,9 @@ export async function runInference(settings, key, options) {
       throw new TestnetError('INFERENCE_FUNDS_LOW', 'Finalized balance cannot cover the requested escrow and fees.');
     }
     if (!options.active()) return null;
+    await options.checkEndpoint?.(settings.endpoint);
     await probeMiner(settings);
+    options.onReachable?.();
     if (!options.active()) return null;
     const chat = {
       version: 'flop.chat-turn.v2', model: settings.model, max_tokens: 128,
@@ -105,7 +107,15 @@ export async function runInference(settings, key, options) {
   } catch (error) {
     if (error.code === 'INFERENCE_FUNDS_LOW' && options.waitForFunds) return { needsFunds: true };
     const diagnostics = getDirectSessionDiagnostics(error);
-    if (!diagnostics) throw error;
+    if (!diagnostics) {
+      if (error.message.startsWith('named miner has no active calibration')) {
+        throw new TestnetError('MINER_UNCALIBRATED', 'The miner has no active finalized calibration.');
+      }
+      if (error.message.startsWith('model must resolve to one verified registry identity')) {
+        throw new TestnetError('MINER_MODEL_UNVERIFIED', 'The miner’s model could not be matched to a unique verified registry entry.');
+      }
+      throw error;
+    }
     const { failure, recovery } = diagnostics;
     const refunded = recovery.outcome === 'confirmed' && ['FORCE_OPEN_EXPIRED', 'TIMED_OUT_REFUNDED'].includes(recovery.code);
     const detail = `Direct miner ${failure.stage} failed (${failure.code}). ` + (refunded

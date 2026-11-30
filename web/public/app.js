@@ -13,6 +13,7 @@ let connected = false, lastContact, connectionIssue;
 let manualCheckBusy = false, lastManualCheck;
 let lastInferenceCheck, previousInferenceSteps;
 let catalogBusy = false, catalogLoaded = false;
+let minerDirectory, minerDirectoryBusy = false;
 const onLaptop = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
 
 if (fragment.has('access') || fragment.has('pair')) history.replaceState(null, '', location.pathname);
@@ -138,7 +139,7 @@ const routeLabels = { gateway: 'Gateway allowance', direct: 'Direct miner · bur
 function renderInference(workflow) {
   text('inference-status', workflow?.message ?? 'Every request shows its route, output and settlement status here.');
   el('inference-status').classList.toggle('bad', workflow?.phase === 'Needs attention');
-  text('inference-metadata', workflow ? [workflow.phase, workflow.mode, routeLabels[workflow.route], workflow.model,
+  text('inference-metadata', workflow ? [workflow.phase, workflow.mode, routeLabels[workflow.route], workflow.minerLabel, workflow.model,
     'Cap ' + workflow.cost + ' test FLOP', workflow.spent === undefined ? null : 'Settled ' + workflow.spent + ' test FLOP',
     workflow.updatedAt ? time.format(workflow.updatedAt) : null].filter(Boolean).join(' · ') : '');
   show('inference-output-panel', !!workflow?.output);
@@ -176,6 +177,9 @@ const statusHelp = {
   'Checking finality': 'The app is checking whether the existing claim’s transfer is final on testnet. It keeps the same signed request while it waits.',
   'Verifying miner and running inference': 'The app checks the burner balance and miner, then submits a session if it can proceed. The Inference tab shows the latest session step.',
   'Waiting for funds': 'The finalized burner balance is too low for the next session. With claims enabled, inference will check again when more funds arrive.',
+  'Finding a miner': 'The app is checking the published list and choosing a miner within your session ceiling.',
+  'Waiting for a miner': 'No eligible miner was ready. The app will retry after a pause and keep the same spending ceiling.',
+  'Checking miner settlement': 'The app is checking the original channel. It can choose a replacement after a confirmed settlement or refund.',
   'Balance too low': 'Inference stopped because the finalized burner balance could not cover another session at this cap. After funding the burner, you can start inference again.',
   'Waiting for testnet': 'The miner or a testnet service is temporarily unreachable. Inference stays enabled and will retry the check.',
   'Checking inference gateway': 'The app is checking the gateway and the testnet key’s allowance and model access.',
@@ -255,28 +259,32 @@ function render() {
   const laptopWallet = state.wallet?.kind === 'laptop';
   const inferenceLocked = !connected || busy || inference.active || inference.busy;
   const needsRecovery = !inference.active && state.inferenceHold;
+  if (document.activeElement !== el('cost') && !busy) el('cost').value = state.inferenceCeiling;
   renderWorkflow('claims', 'Claims', claims, state.pending && !claims.active ? 'A signed claim is saved for recovery.' : '');
-  renderWorkflow('burner-inference', 'Inference', inference, needsRecovery ? 'Review the saved channel before spending again.'
+  renderWorkflow('burner-inference', 'Inference', inference, needsRecovery ? 'Start inference to check the original channel before spending again.'
     : !laptopWallet ? 'Select the laptop burner to run inference.'
     : state.gatewayPending && !inference.active ? 'Check the saved gateway receipt in Inference.'
-    : state.inference ? state.inference.model + ' · ' + (inference.active ? state.options.cost : el('cost').value) + ' FLOP cap per session'
-    : 'Set up a direct miner in Inference.');
+    : inference.active && state.latestInference?.minerLabel ? state.latestInference.minerLabel + ' · ' + state.latestInference.cost + ' FLOP escrow'
+    : state.minerSelection === 'pinned' && state.inference ? state.inference.model + ' · Selected miner'
+    : 'Automatic miner selection · ' + el('cost').value + ' FLOP ceiling per session');
+  const lastPaid = state.lastPaidMiner;
+  text('last-paid-miner', lastPaid ? `Last paid · ${lastPaid.label} · ${flopNumber.format(lastPaid.spent)} FLOP · ${time.format(lastPaid.at)}` : '');
   if (state.gatewayPending) el('route').value = 'gateway';
   show('miner-details', snapshot.desktop && laptopWallet);
   show('gateway-details', snapshot.desktop && laptopWallet);
   show('route-option', !!laptopWallet);
   show('settings', !!laptopWallet);
+  show('miner-picker', !!laptopWallet);
+  renderMinerChoice(inferenceLocked);
   el('route').disabled = inferenceLocked || state.gatewayPending;
-  el('route').querySelector('option[value="direct"]').disabled = !state.inference;
-  if (!state.inference && el('route').value === 'direct') el('route').value = 'gateway';
   const inferenceNote = needsRecovery
     ? 'Spending paused. Review channel ' + state.inferenceHold + ' before proceeding.'
     : state.gatewayPending
       ? 'A saved gateway request is awaiting its receipt.'
     : !laptopWallet
       ? 'Select the laptop burner in Console to run inference.'
-      : el('route').value === 'direct' && state.inference
-        ? 'Saved direct miner · ' + state.inference.model
+      : el('route').value === 'direct'
+        ? state.minerSelection === 'pinned' ? 'Saved direct miner · ' + state.inference?.model : 'The app chooses a direct miner within your session ceiling.'
       : state.gatewayModel
         ? 'Saved gateway model · ' + state.gatewayModel
         : 'The gateway requires a testnet key. New keys can be requested after a finalized grant when enrollment is open.';
@@ -314,9 +322,9 @@ function render() {
   text('toggle-claims', claims.active ? 'Stop claims' : 'Start claims');
   text('toggle-inference', inference.active ? 'Stop inference' : 'Start inference');
   el('toggle-claims').disabled = faded || !configured || (!claims.active && claims.busy);
-  el('toggle-inference').disabled = faded || (!inference.active && (!laptopWallet || inference.busy || !!needsRecovery));
+  el('toggle-inference').disabled = faded || (!inference.active && (!laptopWallet || inference.busy));
   el('start-both').disabled = faded || !laptopWallet || (!claims.active && claims.busy) ||
-    (!inference.active && (inference.busy || !!needsRecovery)) || (claims.active && inference.active);
+    (!inference.active && inference.busy) || (claims.active && inference.active);
   el('stop-both').disabled = faded || (!claims.active && !inference.active);
   for (const id of ['pair', 'forget']) el(id).disabled = faded;
   for (const input of el('settings').elements) input.disabled = inferenceLocked;
@@ -407,14 +415,18 @@ el('copy-diagnostics').onclick = async () => {
     ...(live ? ['Current run totals: ' + live.stats.received + ' FLOP claimed · ' + live.stats.inferences +
       ' settled inference sessions · ' + live.stats.spent + ' FLOP spent from burner · ' + (live.stats.gatewaySpent ?? 0) + ' gateway FLOP used'] : []),
     ...(live?.options ? ['Inference settings: ' + routeLabels[live.options.route] + ' · ' +
-      live.options.cost + ' FLOP cap per session' + (live.options.drain ? ' · using the available balance' : '')] : []),
+      live.options.cost + ' FLOP ceiling per session' + (live.options.drain ? ' · using the available balance' : '') +
+      (live.options.route === 'direct' ? ' · ' + live.options.selection : '')] : []),
     ...(live?.gatewayPending ? ['Gateway recovery: saved receipt pending'] : []),
     ...(live?.inferenceHold ? ['Direct miner recovery: channel ' + live.inferenceHold] : []),
+    ...(live?.minerDirectoryIssue ? ['Miner directory: ' + live.minerDirectoryIssue] : []),
+    ...(live?.lastPaidMiner ? [`Last paid miner: ${live.lastPaidMiner.label} · ${live.lastPaidMiner.miner} · ${live.lastPaidMiner.spent} FLOP · ${new Date(live.lastPaidMiner.at).toISOString()} · ${live.lastPaidMiner.tx}`] : []),
     ...(!el('notice').hidden ? ['Dashboard message: ' + el('notice').textContent] : []),
     ...(live?.steps ?? []).map(step => step.label + ' · ' + stepLabels[step.state] + (step.detail ? ' · ' + step.detail : '')),
     ...(workflow ? [
       '', 'Inference workflow (UTC)',
       [workflow.mode, routeLabels[workflow.route], workflow.model, 'Cap ' + workflow.cost + ' test FLOP'].filter(Boolean).join(' · '),
+      ...(workflow.miner ? ['Miner: ' + (workflow.minerLabel ?? '') + ' · ' + workflow.miner] : []),
       ...(workflow.id ? ['Request ID: ' + workflow.id] : []),
       ...(workflow.channel ? ['Channel: ' + workflow.channel] : []),
       ...(workflow.tx ? ['Settlement transaction: ' + workflow.tx] : []),
@@ -460,7 +472,78 @@ async function manualCheck(path, body, output = 'manual-check-result') {
   }
 }
 el('check-faucet').onclick = () => void manualCheck('check-faucet', {});
-el('check-inference').onclick = () => void manualCheck('check-inference', { route: el('route').value }, 'inference-check-result');
+el('check-inference').onclick = () => void manualCheck('check-inference', { route: el('route').value, cost: el('cost').valueAsNumber }, 'inference-check-result');
+
+function renderMinerChoice(locked) {
+  const select = el('miner-choice');
+  const value = select.value;
+  const entry = minerDirectory?.miners.find(miner => miner.miner === value);
+  el('refresh-miners').disabled = !connected || minerDirectoryBusy;
+  select.disabled = !minerDirectory || locked;
+  el('check-listed-miner').disabled = !entry || !connected || manualCheckBusy || minerDirectoryBusy;
+  el('use-listed-miner').disabled = !snapshot.desktop || locked || minerDirectoryBusy || (!entry && value !== 'auto');
+  text('use-listed-miner', entry ? 'Use selected miner' : 'Use automatic selection');
+  show('miner-choice-detail', !!entry);
+  if (!entry) return;
+  const stamp = value => value ? time.format(value) : 'Unknown';
+  const ceiling = el('cost').valueAsNumber;
+  const suggestion = entry.minimum === null ? 'Published minimum unknown. Confirm the terms with the operator before selecting.'
+    : entry.minimum > ceiling ? 'Published minimum exceeds your ceiling.'
+    : 'Suggested escrow ' + Math.min(ceiling, Math.max(0.02, entry.minimum)) + ' test FLOP. Your ceiling is ' + ceiling + '.';
+  text('miner-suggestion', [suggestion, entry.terms].filter(Boolean).join(' '));
+  el('miner-source').href = entry.source;
+  const facts = [
+    ['Address', entry.miner], ['Session URL', entry.endpoint], ['Model', entry.model],
+    ['Published minimum', entry.minimum === null ? 'Unknown' : entry.minimum + ' test FLOP'],
+    ['Operator report', (entry.reportedOnline ? 'Online reported · ' : '') + stamp(Date.parse(entry.reportedAt)) + (entry.stale ? ' · stale' : '')],
+    ['Laptop check', entry.unreachableAt > (entry.reachableAt ?? 0) ? 'Failed · ' + stamp(entry.unreachableAt) : stamp(entry.reachableAt)],
+    ['Paid settlement on FLOP Scan', stamp(entry.paidAt)], ['Last paid session in this app', stamp(entry.lastSuccess)],
+  ];
+  el('miner-facts').replaceChildren(...facts.flatMap(([label, value]) => {
+    const term = document.createElement('dt');
+    const detail = document.createElement('dd');
+    term.textContent = label;
+    detail.textContent = value;
+    return [term, detail];
+  }));
+}
+
+async function loadMiners(refresh = false) {
+  if (!connected || minerDirectoryBusy) return;
+  minerDirectoryBusy = true;
+  render();
+  try {
+    const initial = !minerDirectory;
+    minerDirectory = await api('miners', { refresh });
+    const picker = el('miner-choice');
+    const current = initial && snapshot.live.minerSelection === 'pinned' ? snapshot.live.inference?.miner : picker.value;
+    picker.replaceChildren(new Option('Automatic (recommended)', 'auto'), ...minerDirectory.miners.map(entry =>
+      new Option([entry.operator + ' ' + entry.label, entry.model, entry.minimum === null ? 'Minimum unknown' : entry.minimum + ' FLOP min',
+        entry.lastSuccess ? 'Paid here' : entry.paidAt ? 'Paid on testnet' : null].filter(Boolean).join(' · '), entry.miner)));
+    picker.value = minerDirectory.miners.some(entry => entry.miner === current) ? current : 'auto';
+    text('miner-directory-status', minerDirectory.issue ?? (minerDirectory.checkedAt
+      ? 'Listings refreshed ' + time.format(minerDirectory.checkedAt) : 'Showing bundled operator listings.'));
+  } catch (error) {
+    text('miner-directory-status', error.message);
+  } finally {
+    minerDirectoryBusy = false;
+    render();
+  }
+}
+el('refresh-miners').onclick = () => void loadMiners(true);
+el('miner-choice').onchange = () => { show('listed-miner-result', false); render(); };
+el('check-listed-miner').onclick = async () => {
+  await manualCheck('check-inference', { route: 'direct', miner: el('miner-choice').value }, 'listed-miner-result');
+  await loadMiners();
+};
+el('use-listed-miner').onclick = () => void act(async () => {
+  const selection = el('miner-choice').value;
+  const entry = minerDirectory.miners.find(miner => miner.miner === selection);
+  await api('inference', entry ? { selection: 'pinned', miner: entry.miner, endpoint: entry.endpoint, model: entry.model } : { selection: 'auto' });
+  el('route').value = 'direct';
+  text('listed-miner-result', entry ? entry.label + ' selected for direct inference.' : 'Automatic miner selection enabled.');
+  show('listed-miner-result', true);
+})();
 
 async function loadCatalog() {
   if (catalogBusy || !connected) return;
@@ -494,7 +577,8 @@ function selectTab(next) {
     show(tab + '-view', tab === next);
     el('tab-' + tab).setAttribute('aria-pressed', String(tab === next));
   }
-  if (next === 'inference' && !catalogLoaded) void loadCatalog();
+  if (next === 'inference' && !minerDirectory) void loadMiners();
+  if (next === 'inference' && el('route').value === 'gateway' && !catalogLoaded) void loadCatalog();
 }
 el('tab-console').onclick = () => selectTab('console');
 el('tab-inference').onclick = () => selectTab('inference');
@@ -570,8 +654,13 @@ el('restore-wallet').onclick = act(async () => {
     clearRestorePreview();
   }
 });
-el('route').onchange = render;
+el('route').onchange = () => { render(); if (el('route').value === 'gateway' && !catalogLoaded) void loadCatalog(); };
 el('settings').oninput = render;
+el('cost').onchange = () => {
+  if (!el('cost').checkValidity()) return;
+  const cost = el('cost').valueAsNumber;
+  void api('inference-ceiling', { cost }).then(refresh).catch(error => showError(error.message));
+};
 el('gateway-settings').onsubmit = event => {
   event.preventDefault();
   void act(async () => {
@@ -599,15 +688,6 @@ function startWorkflow(target) {
   if (needsInference && snapshot.live.gatewayPending) {
     selectTab('inference');
     el('resume-inference').focus();
-    return;
-  }
-  if (needsInference && !snapshot.live.inference) {
-    selectTab('inference');
-    if (snapshot.desktop) {
-      el('miner-details').open = true;
-      el('miner').focus();
-    }
-    showError('Set up a direct miner on the laptop before starting burner-funded inference.');
     return;
   }
   if (needsInference && !el('settings').checkValidity()) {
