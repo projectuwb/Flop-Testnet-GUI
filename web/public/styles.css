@@ -41,7 +41,7 @@ p { color: var(--muted); line-height: 1.48; }
 .badge.good { color: var(--good); border-color: #305146; background: #152b2a; }
 .badge.warn { color: var(--accent); border-color: #57472e; background: #2e261e; }
 .badge.bad { color: #ffadac; border-color: #67394a; background: #341f2a; }
-#settings { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-block: 24px 20px; }
+#settings { max-width: 300px; margin-block: 19px 16px; }
 label { display: grid; gap: 7px; color: var(--muted); font-size: .83rem; font-weight: 650; }
 input, select { min-width: 0; width: 100%; background: #0d1420; border: 1px solid var(--edge); border-radius: 8px; color: #edf1fa; padding: 10px 11px; }
 .buttons { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
@@ -52,8 +52,7 @@ input, select { min-width: 0; width: 100%; background: #0d1420; border: 1px soli
 .secondary { border-color: #36445c; background: #1a2538; color: #eef3ff; }
 .secondary:hover:not(:disabled) { background: #25344d; }
 .runner-actions { margin-top: 20px; }
-#next, .hint { font-size: .81rem; color: var(--muted); }
-#next { padding-left: 4px; }
+.hint { font-size: .81rem; color: var(--muted); }
 #pair-actions { margin-top: 20px; }
 #pair-result { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 7px; margin-top: 13px; }
 #pair-qr { grid-column: 1 / -1; border-radius: 8px; max-width: 100%; height: auto; }
@@ -67,8 +66,6 @@ summary { cursor: pointer; color: var(--muted); font-size: .86rem; }
 #miner-settings, #gateway-settings, #backup-form, #restore-form, #export-form { display: grid; gap: 9px; margin-top: 11px; }
 #miner-settings button, #gateway-settings button, #backup-form button, #restore-form button, #export-form button { justify-self: start; }
 #restore-address { overflow-wrap: anywhere; }
-#inference-option { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
-#inference-option input { width: auto; accent-color: var(--accent); }
 #route-option { margin-top: 11px; max-width: 300px; }
 #power-controls { margin-top: 16px; }
 #power-option { display: flex; align-items: center; gap: 8px; }
@@ -123,13 +120,21 @@ summary { cursor: pointer; color: var(--muted); font-size: .86rem; }
   .top-inner { height: 57px; }
   h2 { font-size: 1.03rem; }
   .card { padding: 14px; }
-  #settings, .tiles { gap: 8px; }
+  .tiles { gap: 8px; }
   .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .switch button { padding-inline: 9px; }
   .heading-row { gap: 6px; }
   #steps li { grid-template-columns: 9px minmax(95px, 1.15fr) minmax(0, 1.65fr); gap: 7px; }
 }
 .dashboard-tabs { margin-bottom: 18px; }
+.workflow-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 17px; }
+.workflow-control { border: 1px solid var(--edge); border-radius: 10px; padding: 12px; min-width: 0; }
+.workflow-control h3 { font-size: .92rem; margin: 0; }
+.workflow-control .section-top { flex-wrap: wrap; align-items: center; gap: 7px; }
+.workflow-control p { overflow-wrap: anywhere; }
+.workflow-control p:empty { display: none; }
+.workflow-control button { margin-top: 10px; }
+@media (max-width: 510px) { .workflow-controls { grid-template-columns: 1fr; } }
 .inference-grid { margin-bottom: 18px; }
 #manual-inference-form { display: grid; gap: 12px; margin-top: 18px; }
 #manual-inference-form button { justify-self: start; }

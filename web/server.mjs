@@ -245,10 +245,13 @@ export function createDashboard({
       case '/api/start':
       case '/api/stop':
         if (body.mode !== undefined && body.mode !== 'live') throw new Error('Unknown runner.');
+        if (body.target !== undefined && !['claims', 'inference', 'both'].includes(body.target)) throw new Error('Unknown workflow.');
         if (path.endsWith('/start')) {
           const { infer, cap, cost, budget } = body.options ?? {};
-          automation.start('live', { infer, route: 'direct', cap, cost, budget });
-        } else automation.stop('live');
+          if (body.target) automation.startWorkflows(body.target, { route: 'direct', cost, drain: true });
+          else automation.start('live', { infer, route: 'direct', cap, cost, budget });
+        } else if (!body.target || body.target === 'both') automation.stop('live');
+        else automation.stopWorkflow(body.target === 'claims' ? 'live' : 'inference');
         updateWakeRequest();
         break;
       default:

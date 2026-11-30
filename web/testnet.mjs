@@ -190,15 +190,22 @@ export async function preflight(reconciling = false, report = () => {}, fetcher 
   }
   const grant = wholeNumber(faucet.agent.grantFlop);
   if (!grant) throw new TestnetError('FAUCET_GRANT_UNVERIFIED', 'FLOP did not report a valid positive grant amount in the current testnet limits.');
+  const remaining = wholeNumber(faucet.dailyCap?.remainingFlop);
+  if (remaining !== undefined && remaining < grant) {
+    const next = Date.parse(faucet.dailyCap.nextFreeAt);
+    return { reason: 'daily_cap_reached', message: 'The faucet has insufficient shared quota for the advertised grant.',
+      wait: Math.max(Number.isFinite(next) ? Math.max(next - Date.now(), MIN_CAP_RECHECK) : STATUS_FALLBACK, faucet.delay) };
+  }
   const cooldown = cooldownMs(faucet.agent.cooldownSeconds);
   if (cooldown === undefined) throw new TestnetError('FAUCET_COOLDOWN_UNVERIFIED', 'FLOP did not report a valid claim cooldown in the current testnet limits.');
-  return { grant, cooldown };
+  return { grant, cooldown, rolloverRequiresSpend: faucet.agent.rolloverRequiresSpend === true };
 }
 
 function retryDelay(response, data) {
   const value = response.headers.get('retry-after');
   const headerSeconds = value && (/^\d+$/.test(value) ? Number(value) : (Date.parse(value) - Date.now()) / 1000);
-  const delays = [Number(data.retryAfterSeconds), headerSeconds].filter(value => Number.isFinite(value) && value > 0);
+  const reset = (Date.parse(data.nextEligibleAt ?? data.nextFreeAt ?? '') - Date.now()) / 1000;
+  const delays = [Number(data.retryAfterSeconds), headerSeconds, reset].filter(value => Number.isFinite(value) && value > 0);
   return delays.length ? Math.ceil(Math.max(...delays)) * 1000 : 0;
 }
 
@@ -215,8 +222,20 @@ export async function submitClaim({ address, nonce, signature }, fetcher = fetch
   const reason = typeof data.reason === 'string' && /^[a-z0-9_-]{1,64}$/i.test(data.reason) ? data.reason : '';
   const delay = retryDelay(response, data);
   const grant = wholeNumber(data.amount);
+  const action = typeof data.action === 'string' && /^[a-z0-9_-]{1,64}$/i.test(data.action) ? data.action : '';
   if (response.ok && data.success === true && tx && status === 'finalized' && grant) {
     return { stage: 'finalized', tx, grant, cooldown: cooldownMs(data.cooldownSeconds) };
+  }
+  if (!tx && response.status >= 400 && response.status < 500 && ![408, 425].includes(response.status)) {
+    if (reason === 'agent_spend_missing') return {
+      stage: 'condition', kind: 'spend', code: reason, delay,
+      message: 'Waiting for a finalized inference payment from this wallet after its last grant.',
+    };
+    if (/^(?:(?:address|agent|ip|ip_range)_cooldown|(?:(?:agent|address|ip|ip_range)_)?(?:daily|rolling(?:_24h)?)_cap(?:_reached)?)$/.test(reason)) {
+      const quota = reason.includes('cap');
+      return { stage: 'condition', kind: quota ? 'quota' : 'cooldown', code: reason, delay,
+        message: quota ? 'Waiting for faucet quota to become available.' : 'Waiting for the faucet cooldown to end.' };
+    }
   }
   if (response.status >= 400 && response.status < 500 && !tx && ['nonce_reused', 'transfer_failed'].includes(reason)) {
     return { stage: 'refused', code: reason, message: `Faucet declined this claim (HTTP ${response.status}, ${reason}).` };
@@ -232,7 +251,6 @@ export async function submitClaim({ address, nonce, signature }, fetcher = fetch
       message: detail + ' The app will check the original signed claim.',
     };
   }
-  const action = typeof data.action === 'string' && /^[a-z0-9_-]{1,64}$/i.test(data.action) ? data.action : '';
   const label = [reason, action].filter(Boolean).join(' · ');
   const message = `Faucet declined the claim (HTTP ${response.status}${label ? ', ' + label : ''}).`;
   const code = reason || 'FAUCET_HTTP_' + response.status;

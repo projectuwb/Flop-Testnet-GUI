@@ -32,8 +32,7 @@
     <div class="grid">
       <section class="card runner" aria-labelledby="runner-title">
         <div class="section-top">
-          <div><h2 id="runner-title">Runner</h2><p>Claim test FLOP and run capped inference.</p></div>
-          <span id="status" class="badge">Stopped</span>
+          <div><h2 id="runner-title">Runner</h2><p>Run claims and burner inference independently or together.</p></div>
         </div>
         <div id="live-info">
           <p id="wallet-status">Choose a wallet to claim test FLOP.</p>
@@ -70,18 +69,28 @@
             <select id="account" aria-label="SubWallet account"></select>
             <button id="use-account" type="button" class="secondary">Use account</button>
           </div>
-          <label id="inference-option" hidden><input id="infer" type="checkbox"> Spend burner FLOP on capped inference</label>
-          <p id="automation-inference-summary" class="hint" hidden></p>
         </div>
         <div id="approval" class="alert warn" hidden>
           <p>Approve this claim in SubWallet to continue.</p>
           <button id="approve" type="button" class="secondary">Review and sign</button>
         </div>
-        <p id="issue" class="alert bad" role="alert" hidden></p>
+        <div class="workflow-controls">
+          <section class="workflow-control" aria-labelledby="claims-label">
+            <div class="section-top"><h3 id="claims-label">Claims</h3><span id="claims-status" class="badge">Stopped</span></div>
+            <p id="claims-detail" class="hint" role="status"></p>
+            <p id="claims-next" class="hint"></p>
+            <button id="toggle-claims" class="secondary" type="button" disabled>Start claims</button>
+          </section>
+          <section class="workflow-control" aria-labelledby="burner-inference-label">
+            <div class="section-top"><h3 id="burner-inference-label">Burner inference</h3><span id="burner-inference-status" class="badge">Stopped</span></div>
+            <p id="burner-inference-detail" class="hint" role="status"></p>
+            <p id="burner-inference-next" class="hint"></p>
+            <button id="toggle-inference" class="secondary" type="button" disabled>Start inference</button>
+          </section>
+        </div>
         <div class="runner-actions buttons">
-          <button id="start" class="primary" type="button" disabled><span aria-hidden="true">▶︎</span> Start</button>
-          <button id="stop" class="secondary" type="button" disabled><span aria-hidden="true">■</span> Stop</button>
-          <span id="next"></span>
+          <button id="start-both" class="primary" type="button" disabled>Start both</button>
+          <button id="stop-both" class="secondary" type="button" disabled>Stop both</button>
         </div>
         <div id="power-controls" hidden>
           <label id="power-option"><input id="keep-awake" type="checkbox"> Keep Windows awake while automation runs</label>
@@ -107,7 +116,7 @@
     </div>
     <section class="card progress" aria-labelledby="progress-title">
       <div class="section-top">
-        <div><h2 id="progress-title">Run progress</h2><p id="progress-description">Start the runner to see the status of each testnet step.</p></div>
+        <div><h2 id="progress-title">Run progress</h2><p>Testnet checks, claim confirmation and inference settlement.</p></div>
         <button id="copy-diagnostics" class="secondary" type="button" disabled>Copy diagnostics</button>
       </div>
       <div class="buttons readonly-checks">
@@ -116,7 +125,7 @@
       <form id="verify-claim-form" class="buttons readonly-checks" hidden>
         <label>Saved claim’s block number<input id="claim-block" type="number" min="1" step="1" required></label>
         <button id="verify-claim" class="secondary" type="submit">Verify saved claim</button>
-        <span id="verify-claim-hint" class="hint" hidden>Stop the runner to verify this claim by block number.</span>
+        <span id="verify-claim-hint" class="hint" hidden>Stop claims to verify this claim by block number.</span>
       </form>
       <p id="manual-check-result" class="hint" role="status" hidden></p>
       <ol id="steps" aria-live="polite"></ol>
@@ -148,7 +157,7 @@
       <div class="grid inference-grid">
         <section class="card runner" aria-labelledby="inference-title">
           <div class="section-top">
-            <div><h2 id="inference-title">Inference</h2><p>Set limits for Console automation and choose a route for manual requests.</p></div>
+            <div><h2 id="inference-title">Inference</h2><p>Set the per-session cap and choose a route for manual requests.</p></div>
           </div>
           <p id="inference-block" class="alert warn"></p>
           <details id="gateway-details" hidden>
@@ -176,9 +185,7 @@
           </label>
           <p id="route-help" class="hint"></p>
           <form id="settings" autocomplete="off">
-            <label>Session limit<input id="cap" type="number" min="1" max="100" value="1" required></label>
             <label>Test FLOP cap per session<input id="cost" type="number" min="0.000001" max="10" step="0.000001" value="0.1" required></label>
-            <label>Run budget · test FLOP<input id="budget" type="number" min="0.000001" max="100" step="0.000001" value="0.1" required></label>
           </form>
           <div class="buttons">
             <button id="check-inference" class="secondary" type="button" disabled>Check route readiness</button>
@@ -203,7 +210,6 @@
           <p id="manual-inference-hint" class="hint"></p>
           <div class="buttons readonly-checks">
             <button id="resume-inference" class="secondary" type="button" hidden>Check saved receipt</button>
-            <button id="stop-inference" class="secondary" type="button" disabled>Stop runner</button>
           </div>
         </section>
       </div>

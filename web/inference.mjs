@@ -31,11 +31,11 @@ export async function probeMiner(settings) {
       redirect: 'error', signal: AbortSignal.timeout(8000),
     });
   } catch {
-    throw new Error('The configured miner could not be reached over HTTPS.');
+    throw new TestnetError('MINER_UNREACHABLE', 'The configured miner could not be reached over HTTPS.');
   }
   await probe.body?.cancel();
   if (!probe.ok && ![401, 403].includes(probe.status)) {
-    throw new Error(`The miner’s session endpoint returned HTTP ${probe.status}. Check the HTTPS session URL.`);
+    throw new TestnetError('HTTP_' + probe.status, `The miner’s session endpoint returned HTTP ${probe.status}.`);
   }
   return probe.status;
 }
@@ -53,15 +53,22 @@ export async function runInference(settings, key, options) {
   }
   // The SDK watches finalized submissions over WebSocket and validates the
   // named miner's finalized calibration, model identity and signed turn.
-  const client = await FlopClient.createWithKeypair(RPC.replace('https:', 'wss:'), signer, { expectedGenesisHash: GENESIS });
+  const client = await FlopClient.createWithKeypair(RPC.replace('https:', 'wss:'), signer, { expectedGenesisHash: GENESIS })
+    .catch(error => {
+      if (!error.message.startsWith('RPC unreachable:')) throw error;
+      throw new TestnetError('INFERENCE_RPC_UNREACHABLE', 'The testnet RPC could not be reached to check the burner balance.');
+    });
   try {
     const head = await client.api.rpc.chain.getFinalizedHead();
     const finalized = await client.api.at(head);
     const balance = await finalized.query.system.account(signer.address);
     const escrow = flopRaw(options.cost);
-    if (BigInt(balance.data.free.toString()) <= escrow) {
-      if (options.waitForFunds) return { needsFunds: true };
-      throw new Error('Finalized balance cannot cover the requested escrow and fees.');
+    const free = BigInt(balance.data.free.toString());
+    const frozen = BigInt(balance.data.frozen.toString());
+    const deposit = BigInt(finalized.consts.balances.existentialDeposit.toString());
+    const reserve = frozen > deposit ? frozen : deposit;
+    if (free <= escrow + reserve) {
+      throw new TestnetError('INFERENCE_FUNDS_LOW', 'Finalized balance cannot cover the requested escrow and fees.');
     }
     if (!options.active()) return null;
     await probeMiner(settings);
@@ -73,7 +80,16 @@ export async function runInference(settings, key, options) {
     const result = await runDirectSession({
       ...settings, api: client.api, signer, maxFlop: escrow, chat,
       maxDurationSeconds: 1200, via: 'force',
-      onPrepared: options.prepare,
+      onPrepared: async intent => {
+        const sessionKey = computeChannel.SessionKey.fromSeed(Buffer.from(intent.sessionSeed.slice(2), 'hex'));
+        const fee = await client.api.tx.computeChannel.forceOpen(intent.miner, intent.modelHash, intent.measuredRoot,
+          intent.decodePolicyHash, intent.precision, sessionKey.publicKey,
+          { max_turns: 1, max_duration: intent.maxDuration, reattest_every: 1 }, intent.escrow, intent.nonce).paymentInfo(signer);
+        if (free < escrow + reserve + BigInt(fee.partialFee.toString())) {
+          throw new TestnetError('INFERENCE_FUNDS_LOW', 'Finalized balance cannot cover the requested escrow and estimated opening fee.');
+        }
+        await options.prepare(intent);
+      },
       onVerified: (receipt, settlement) => options.verify(receipt, settlement, computeChannel.renderDirectChat(receipt, chat).content),
     });
     const { settlement } = result;
@@ -84,8 +100,10 @@ export async function runInference(settings, key, options) {
     if (spent < 0n || spent > escrow || !/^0x[0-9a-f]{64}$/i.test(result.settleTx)) {
       throw new Error('The SDK returned an unexpected settlement. Review the channel before spending again.');
     }
-    return { spent: Number(spent) / Number(FLOP), tx: result.settleTx, output: result.reply };
+    return { spent: Number(spent) / Number(FLOP), minerPaid: Number(settlement.minerPaid) / Number(FLOP),
+      channel: '0x' + Buffer.from(result.channelId).toString('hex'), tx: result.settleTx, output: result.reply };
   } catch (error) {
+    if (error.code === 'INFERENCE_FUNDS_LOW' && options.waitForFunds) return { needsFunds: true };
     const diagnostics = getDirectSessionDiagnostics(error);
     if (!diagnostics) throw error;
     const { failure, recovery } = diagnostics;

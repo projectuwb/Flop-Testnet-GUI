@@ -74,8 +74,6 @@ function disconnected(error) {
 const stepLabels = { waiting: 'Waiting', working: 'In progress', done: 'Done', failed: 'Failed', skipped: 'Skipped' };
 
 function renderProgress(state) {
-  const summary = state.issue || (state.started ? state.status : 'Start the runner to see what each step does.');
-  text('progress-description', summary);
   el('copy-diagnostics').disabled = false;
   const serialized = JSON.stringify(state.steps);
   if (previousSteps === serialized) return;
@@ -163,6 +161,13 @@ function renderInference(workflow) {
   }));
 }
 
+function renderWorkflow(id, flow, idleDetail = '') {
+  text(id + '-status', flow.status);
+  el(id + '-status').className = 'badge ' + (flow.status === 'Needs attention' ? 'bad' : flow.issue ? 'warn' : flow.active ? 'good' : '');
+  text(id + '-detail', flow.issue || idleDetail);
+  text(id + '-next', flow.due && flow.due > Date.now() + 2_000 ? 'Next check ' + time.format(flow.due) : '');
+}
+
 function render() {
   for (const id of ['check-faucet', 'check-inference']) el(id).disabled = !connected || manualCheckBusy;
   el('refresh-catalog').disabled = !connected || catalogBusy;
@@ -186,15 +191,13 @@ function render() {
   renderProgress(state);
   renderInference(state.latestInference);
   show('verify-claim-form', !!(state.pending && state.tx));
-  show('verify-claim-hint', state.active);
+  const claims = state.claimRun;
+  const inference = state.inferenceRun;
+  show('verify-claim-hint', claims.active);
   for (const id of ['claim-block', 'verify-claim']) {
-    el(id).disabled = !connected || manualCheckBusy || state.active || state.busy;
+    el(id).disabled = !connected || manualCheckBusy || claims.active || claims.busy;
   }
   const stats = lifetime ? state.total : state.stats;
-  text('status', state.status);
-  el('status').className = 'badge ' + (state.issue ? 'bad' : state.approval ? 'warn' : state.active ? 'good' : '');
-  show('issue', !!state.issue);
-  text('issue', state.issue || '');
   show('approval', !!state.approval);
   el('approve').disabled = busy || !connected || !state.approval;
   const configured = !!state.wallet;
@@ -202,19 +205,23 @@ function render() {
   text('wallet-status', configured ? walletLabel + ' · ' + state.wallet.address : 'Choose a wallet to claim test FLOP.');
   const locked = !connected || busy || state.active || state.busy;
   const laptopWallet = state.wallet?.kind === 'laptop';
-  const canInfer = laptopWallet && !state.inferenceHold;
-  if (!canInfer) el('infer').checked = false;
+  const inferenceLocked = !connected || busy || inference.active || inference.busy;
+  const needsRecovery = !inference.active && state.inferenceHold;
+  renderWorkflow('claims', claims, state.pending && !claims.active ? 'A signed claim is saved for recovery.' : '');
+  renderWorkflow('burner-inference', inference, needsRecovery ? 'Review the saved channel before spending again.'
+    : !laptopWallet ? 'Select the laptop burner to run inference.'
+    : state.gatewayPending && !inference.active ? 'Check the saved gateway receipt in Inference.'
+    : state.inference ? state.inference.model + ' · ' + (inference.active ? state.options.cost : el('cost').value) + ' FLOP cap per session'
+    : 'Set up a direct miner in Inference.');
   if (state.gatewayPending) el('route').value = 'gateway';
   show('miner-details', snapshot.desktop && laptopWallet);
   show('gateway-details', snapshot.desktop && laptopWallet);
-  show('inference-option', !!canInfer);
   show('route-option', !!laptopWallet);
   show('settings', !!laptopWallet);
-  el('infer').disabled = locked;
-  el('route').disabled = locked || state.gatewayPending;
+  el('route').disabled = inferenceLocked || state.gatewayPending;
   el('route').querySelector('option[value="direct"]').disabled = !state.inference;
   if (!state.inference && el('route').value === 'direct') el('route').value = 'gateway';
-  const inferenceNote = state.inferenceHold
+  const inferenceNote = needsRecovery
     ? 'Spending paused. Review channel ' + state.inferenceHold + ' before proceeding.'
     : state.gatewayPending
       ? 'A saved gateway request is awaiting its receipt.'
@@ -229,23 +236,14 @@ function render() {
   text('route-help', laptopWallet ? el('route').value === 'gateway'
     ? 'Requests use your gateway key’s allowance.'
     : 'Requests use the burner wallet’s test FLOP. Testnet transaction fees are additional.' : '');
-  show('automation-inference-summary', !!canInfer && el('infer').checked);
-  text('automation-inference-summary', state.gatewayPending
-    ? 'Check the saved gateway receipt in Inference before spending from the burner.'
-    : !state.inference ? 'Set up a direct miner in Inference to spend from the burner.'
-    : state.inference.model + ' · ' + el('cap').value + ' session(s) · ' + el('cost').value +
-      ' FLOP cap · ' + el('budget').value + ' FLOP budget. Edit in Inference.');
-  const manualLocked = locked || !canInfer || state.pending || state.gatewayPending;
+  const manualLocked = inferenceLocked || !laptopWallet || needsRecovery || state.gatewayPending;
   el('send-inference').disabled = manualLocked;
   el('manual-prompt').disabled = manualLocked;
-  text('manual-inference-hint', state.pending ? 'Verify the saved claim in Console before sending a request.'
-    : state.active ? 'Stop the runner before sending a manual request.' : '');
+  text('manual-inference-hint', inference.active ? 'Stop inference before sending a manual request.' : '');
   show('resume-inference', state.gatewayPending);
-  el('resume-inference').disabled = locked;
-  el('stop-inference').disabled = busy || !connected || !state.active;
-  for (const id of ['miner-settings', 'gateway-settings']) {
-    for (const input of el(id).elements) input.disabled = locked;
-  }
+  el('resume-inference').disabled = inferenceLocked;
+  for (const input of el('miner-settings').elements) input.disabled = inferenceLocked;
+  for (const input of el('gateway-settings').elements) input.disabled = locked;
   if (state.inference && !el('miner-details').open) {
     for (const id of ['miner', 'endpoint', 'model']) el(id).value = state.inference[id];
   }
@@ -264,11 +262,16 @@ function render() {
   text('phone-status', snapshot.desktop
     ? 'Give your phone private access to this laptop’s dashboard.'
     : 'Paired to the laptop. Keep the laptop awake to run automation.');
-  el('start').disabled = locked || !configured;
-  el('stop').disabled = busy || !connected || !state.active;
-  for (const id of ['pair', 'forget']) el(id).disabled = busy || !connected;
-  for (const input of el('settings').elements) input.disabled = locked;
-  text('next', state.due ? 'Next check ' + time.format(state.due) : '');
+  const faded = !connected || busy;
+  text('toggle-claims', claims.active ? 'Stop claims' : 'Start claims');
+  text('toggle-inference', inference.active ? 'Stop inference' : 'Start inference');
+  el('toggle-claims').disabled = faded || !configured || (!claims.active && claims.busy);
+  el('toggle-inference').disabled = faded || (!inference.active && (!laptopWallet || inference.busy || !!needsRecovery));
+  el('start-both').disabled = faded || !laptopWallet || (!claims.active && claims.busy) ||
+    (!inference.active && (inference.busy || !!needsRecovery)) || (claims.active && inference.active);
+  el('stop-both').disabled = faded || (!claims.active && !inference.active);
+  for (const id of ['pair', 'forget']) el(id).disabled = faded;
+  for (const input of el('settings').elements) input.disabled = inferenceLocked;
   const balance = snapshot.walletBalance;
   const balanceDetail = {
     unselected: 'Select a wallet',
@@ -282,7 +285,7 @@ function render() {
   text('claims', number.format(stats.claims));
   text('received', number.format(stats.received) + ' FLOP received');
   text('inferences', number.format(stats.inferences));
-  text('progress-label', !lifetime && state.options ? 'of ' + state.options.cap + ' planned' : 'Completed');
+  text('progress-label', 'Settled');
   text('spent', flopNumber.format(stats.spent));
   text('gateway-spent', flopNumber.format(stats.gatewaySpent ?? 0));
   text('budget-label', 'Settled inference · fees separate');
@@ -337,7 +340,11 @@ el('copy-diagnostics').onclick = async () => {
   const report = [
     'FLOP Console · Testnet diagnostics',
     'Time: ' + new Date().toISOString(),
-    ...(live ? ['Last known runner status: ' + live.status] : []),
+    ...(!live ? [] : [['Claims', live.claimRun], ['Inference', live.inferenceRun]].flatMap(([label, flow]) => [
+      label + ': ' + flow.status + (flow.active ? ' (enabled)' : ''),
+      ...(flow.issue ? [label + ' detail: ' + flow.issue + (flow.issueCode ? ' · ' + flow.issueCode : '')] : []),
+      ...(flow.due ? [label + ' next check: ' + new Date(flow.due).toISOString()] : []),
+    ])),
     ...(runtime ? ['Laptop: ' + runtime.platform + ' · Node ' + runtime.node] : []),
     'Dashboard connection: ' + (connectionIssue || 'connected'),
     ...(lastContact ? ['Last dashboard reply: ' + new Date(lastContact).toISOString()] : []),
@@ -346,17 +353,15 @@ el('copy-diagnostics').onclick = async () => {
     ...(live?.lastFaucetCheck ? ['Last runner faucet check: ' + new Date(live.lastFaucetCheck).toISOString()] : []),
     ...(live?.lastClaimCheck ? ['Last signed claim request: ' + new Date(live.lastClaimCheck).toISOString()] : []),
     ...(live?.pending ? ['Claim recovery: original signed request saved' + (live.tx ? ' · public transaction ' + live.tx : '')] : []),
-    ...(live?.due ? ['Next scheduled check: ' + new Date(live.due).toISOString()] : []),
     ...(lastManualCheck ? ['Manual check: ' + lastManualCheck] : []),
     ...(lastInferenceCheck ? ['Inference readiness: ' + lastInferenceCheck] : []),
     ...(balance?.value === undefined ? [] : ['Burner or selected wallet balance: ' + balance.value + ' test FLOP · ' + balance.status]),
     ...(live ? ['Current run totals: ' + live.stats.received + ' FLOP claimed · ' + live.stats.inferences +
       ' settled inference sessions · ' + live.stats.spent + ' FLOP spent from burner · ' + (live.stats.gatewaySpent ?? 0) + ' gateway FLOP used'] : []),
-    ...(live?.options ? ['Run limits: ' + routeLabels[live.options.route] + ' · ' + live.options.cap + ' session(s) · ' +
-      live.options.cost + ' FLOP cap · ' + live.options.budget + ' FLOP budget'] : []),
+    ...(live?.options ? ['Inference settings: ' + routeLabels[live.options.route] + ' · ' +
+      live.options.cost + ' FLOP cap per session' + (live.options.drain ? ' · using the available balance' : '')] : []),
     ...(live?.gatewayPending ? ['Gateway recovery: saved receipt pending'] : []),
     ...(live?.inferenceHold ? ['Direct miner recovery: channel ' + live.inferenceHold] : []),
-    ...(live?.issue ? ['Issue: ' + live.issue, ...(live.issueCode ? ['Code: ' + live.issueCode] : [])] : []),
     ...(!el('notice').hidden ? ['Dashboard message: ' + el('notice').textContent] : []),
     ...(live?.steps ?? []).map(step => step.label + ' · ' + stepLabels[step.state] + (step.detail ? ' · ' + step.detail : '')),
     ...(workflow ? [
@@ -517,7 +522,6 @@ el('restore-wallet').onclick = act(async () => {
     clearRestorePreview();
   }
 });
-el('infer').onchange = render;
 el('route').onchange = render;
 el('settings').oninput = render;
 el('gateway-settings').onsubmit = event => {
@@ -542,14 +546,14 @@ el('miner-settings').onsubmit = event => {
   })();
 };
 
-el('start').onclick = () => {
-  const infer = !el('inference-option').hidden && el('infer').checked;
-  if (infer && snapshot.live.gatewayPending) {
+function startWorkflow(target) {
+  const needsInference = target !== 'claims' && !snapshot.live.inferenceRun.active;
+  if (needsInference && snapshot.live.gatewayPending) {
     selectTab('inference');
     el('resume-inference').focus();
     return;
   }
-  if (infer && !snapshot.live.inference) {
+  if (needsInference && !snapshot.live.inference) {
     selectTab('inference');
     if (snapshot.desktop) {
       el('miner-details').open = true;
@@ -558,17 +562,22 @@ el('start').onclick = () => {
     showError('Set up a direct miner on the laptop before starting burner-funded inference.');
     return;
   }
-  if (infer && !el('settings').checkValidity()) {
+  if (needsInference && !el('settings').checkValidity()) {
     selectTab('inference');
     el('settings').reportValidity();
     return;
   }
-  void act(() => api('start', { options: {
-    cap: el('cap').valueAsNumber, cost: el('cost').valueAsNumber, budget: el('budget').valueAsNumber, infer,
-  } }))();
-};
-el('stop').onclick = act(() => api('stop', {}));
-el('stop-inference').onclick = el('stop').onclick;
+  void act(() => api('start', { target, options: { cost: el('cost').valueAsNumber } }))();
+}
+
+function toggleWorkflow(target, active) {
+  if (active) void act(() => api('stop', { target }))();
+  else startWorkflow(target);
+}
+el('toggle-claims').onclick = () => toggleWorkflow('claims', snapshot.live.claimRun.active);
+el('toggle-inference').onclick = () => toggleWorkflow('inference', snapshot.live.inferenceRun.active);
+el('start-both').onclick = () => startWorkflow('both');
+el('stop-both').onclick = act(() => api('stop', { target: 'both' }));
 el('resume-inference').onclick = act(() => api('resume-inference', {}));
 el('manual-inference-form').onsubmit = event => {
   event.preventDefault();

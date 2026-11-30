@@ -9,6 +9,7 @@ import { Automation } from './automation.mjs';
 import { createDashboard } from './server.mjs';
 import { burnerAddress, CLAIM_PATH, GENESIS, preflight, signClaim, submitClaim, TestnetError } from './testnet.mjs';
 import { createGateway, GATEWAY } from './gateway.mjs';
+import { readPaidInference } from './claim-conditions.mjs';
 
 const TX = '0x' + 'a'.repeat(64);
 const makeKey = () => generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -98,21 +99,24 @@ test('uncertain wallet-funded inference records the channel and blocks repeat sp
   runner.createBurner();
   runner.configureInference({ miner: burnerAddress(makeKey()), endpoint: 'https://example.org', model: 'mining/model' });
   runner.start('live', { infer: true, cost: 1 });
-  await until(() => runner.view('live').status === 'Needs attention');
+  await until(() => runner.view('live').inferenceRun.status === 'Needs attention');
   const state = runner.view('live');
   assert.equal(state.inferenceHold, TX);
   assert.equal(state.total.claims, 1);
+  assert.equal(state.claimRun.active, true);
   assert.equal(state.total.inferences, 0);
   assert.doesNotMatch(JSON.stringify(state), /private recovery data/);
   assert.throws(() => runner.start('live', { infer: true }), /needs reconciliation/);
 });
 
 test('Console automation uses an existing burner balance even if a gateway route is supplied', async t => {
+  let sessions = 0;
   const { runner } = fixture(t, {
     preflight: async () => assert.fail('The burner already has funds'),
     runInference: async (_, _key, { cost, waitForFunds, prepare }) => {
       assert.equal(cost, 0.1);
       assert.equal(waitForFunds, true);
+      if (sessions++ >= 2) return { needsFunds: true };
       await prepare({ channelId: TX });
       return { spent: 0.05, tx: TX };
     },
@@ -126,7 +130,7 @@ test('Console automation uses an existing burner balance even if a gateway route
   const token = new URLSearchParams(desktop.hash.slice(1)).get('access');
   const start = () => fetch(desktop.origin + '/api/start', {
     method: 'POST', headers: { Authorization: 'Bearer ' + token, Origin: desktop.origin, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ options: { infer: true, route: 'gateway' } }),
+    body: JSON.stringify({ target: 'inference', options: { route: 'gateway' } }),
   });
   assert.equal((await start()).status, 400);
   assert.equal(runner.view('live').active, false);
@@ -139,8 +143,85 @@ test('Console automation uses an existing burner balance even if a gateway route
   assert.equal(state.stats.gatewaySpent, 0);
   assert.equal(state.stats.claims, 0);
   assert.equal(state.latestInference.mode, 'Automatic');
+  await runner.step('inference');
+  assert.equal(runner.view('live').stats.spent, 0.1);
+  await runner.step('inference');
+  assert.equal(runner.view('live').inferenceRun.status, 'Balance too low');
+  assert.equal(runner.view('live').inferenceRun.active, false);
+});
+
+test('a spend refusal pauses new claims until direct inference settles, then claims can resume', async t => {
+  let submissions = 0;
+  let settle;
+  let checks = 0;
+  const { runner } = fixture(t, {
+    preflight: async () => ({ grant: 1 }),
+    submitClaim: async () => ++submissions === 1 ? {
+      stage: 'condition', kind: 'spend', code: 'agent_spend_missing', message: 'Waiting for a finalized spend.',
+    } : { stage: 'finalized', tx: TX, grant: 10 },
+    readPaidInference: async () => { checks++; return null; },
+    runInference: async (_, _key, { prepare }) => {
+      await prepare({ channelId: TX });
+      await new Promise(resolve => { settle = resolve; });
+      return { spent: 0.05, tx: TX };
+    },
+  });
+  runner.createBurner();
+  runner.claim.grantConfirmedAt = Date.now() - 1000;
+  runner.configureInference({ miner: burnerAddress(makeKey()), endpoint: 'https://example.org', model: 'mining/model' });
+  runner.startWorkflows('claims');
+  await until(() => runner.view('live').claimRun.status === 'Waiting for qualifying spend');
   await runner.step('live');
-  assert.equal(runner.view('live').status, 'Completed');
+  assert.equal(checks, 1);
+  assert.equal(submissions, 1);
+  runner.startWorkflows('both', { route: 'direct', drain: true });
+  await until(() => settle);
+  runner.stopWorkflow('inference');
+  assert.equal(runner.view('live').claimRun.active, true);
+  assert.equal(runner.view('live').inferenceRun.status, 'Stopping');
+  settle();
+  await until(() => runner.view('live').stats.claims === 1);
+  assert.equal(submissions, 2);
+  assert.equal(runner.view('live').inferenceRun.status, 'Stopped');
+});
+
+test('a quota refusal keeps its retry time after restarting the dashboard', async t => {
+  let posts = 0;
+  const upstream = {
+    preflight: async () => ({ grant: 1 }),
+    submitClaim: async () => {
+      posts++;
+      return { stage: 'condition', kind: 'quota', code: 'agent_daily_cap', delay: 60_000, message: 'Waiting for quota.' };
+    },
+  };
+  const { runner, directory } = fixture(t, upstream);
+  runner.createBurner();
+  runner.startWorkflows('claims');
+  await until(() => runner.view('live').claimRun.status === 'Waiting for quota');
+  const deadline = runner.claim.next;
+  runner.stop('live');
+  const reopened = new Automation(directory, upstream);
+  t.after(() => reopened.stop('live'));
+  reopened.startWorkflows('claims');
+  await until(() => reopened.view('live').claimRun.status === 'Waiting for quota');
+  assert.equal(reopened.claim.next, deadline);
+  assert.equal(posts, 1);
+});
+
+test('faucet conditions are definitive even on conflict, and indexed payments must match the wallet', async () => {
+  const result = await submitClaim({}, async () => Response.json({ reason: 'agent_spend_missing' }, { status: 409 }));
+  assert.equal(result.stage, 'condition');
+  assert.equal(result.kind, 'spend');
+  const wallet = burnerAddress(makeKey());
+  const at = Date.now() - 1000;
+  const paid = { channelId: TX, agentAddress: wallet, paymentStatus: 'PAID', status: 'Settled', updatedAt: new Date(at).toISOString() };
+  const fetcher = async () => Response.json({ items: [
+    { ...paid, channelId: '0x' + 'f'.repeat(64), agentAddress: burnerAddress(makeKey()) },
+    { ...paid, channelId: '0x' + 'b'.repeat(64), paymentStatus: 'REFUNDED' }, paid,
+  ] });
+  assert.deepEqual(await readPaidInference(wallet, at - 1, [], fetcher), { id: TX, at });
+  assert.equal(await readPaidInference(wallet, at, [], fetcher), null);
+  assert.equal(await readPaidInference(wallet, at - 1, [TX], fetcher), null);
 });
 
 test('a manual direct request shows verified output before counting the wallet settlement', async t => {
@@ -314,7 +395,7 @@ test('new claims read the advertised grant amount and cooldown instead of fixed 
       network: 'testnet', faucet: { status: 'open', agent: { claimPath: CLAIM_PATH, grantFlop: 1, cooldownSeconds: 7200 } },
     });
   });
-  assert.deepEqual(availability, { grant: 1, cooldown: 7_200_000 });
+  assert.deepEqual(availability, { grant: 1, cooldown: 7_200_000, rolloverRequiresSpend: false });
 });
 
 test('a one-FLOP finalized receipt recovers an older saved claim without minting a new nonce', async t => {
@@ -469,8 +550,10 @@ test('gateway keeps the original request across restart and accounts for settlem
   };
   const { runner, directory } = fixture(t, upstream, gateway);
   runner.createBurner();
-  runner.start('live', { infer: true, cap: 1, cost: 1 });
-  await until(() => runner.view('live').status === 'Checking gateway receipt' && runner.view('live').due);
+  runner.claim.grantConfirmedAt = Date.now();
+  runner.claim.grantRemaining = 10;
+  runner.manualInference({ route: 'gateway', cost: 1, prompt: 'Give a short answer.' });
+  await until(() => runner.view('live').inferenceRun.status === 'Checking gateway receipt' && runner.view('live').inferenceRun.due);
   assert.equal(runner.view('live').total.inferences, 0);
   assert.doesNotMatch(JSON.stringify(runner.view('live')), /flop_fixture_test_gateway_key/);
   runner.stop('live');
