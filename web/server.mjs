@@ -77,14 +77,15 @@ export function createDashboard({
   const desktop = random();
   const local = `http://127.0.0.1:${port}`;
   const sessions = new Map();
+  const startedAt = Date.now();
   let pair, configuring = false;
-  let previousPower = awake.status, lastPowerCheck = Date.now(), powerChangedAt;
+  let previousPower = awake.status, heartbeatAt = startedAt, lastGap, powerChangedAt;
 
   function updateWakeRequest() {
     const wanted = automation.keepAwake && Object.values(automation.runs).some(run => run.active || run.busy);
     const now = Date.now();
-    const gap = now - lastPowerCheck;
-    lastPowerCheck = now;
+    const gap = now - heartbeatAt;
+    heartbeatAt = now;
     awake.setWanted(wanted);
     const messages = {
       starting: 'Requesting Windows idle-sleep prevention for this run.',
@@ -93,8 +94,11 @@ export function createDashboard({
       failed: 'Windows awake helper failed. Idle sleep may interrupt the runner.',
     };
     try {
-      if (gap >= 30_000 && wanted && previousPower === 'active') {
-        automation.record('live', 'info', `Launcher heartbeat paused for about ${Math.round(gap / 1000)} seconds. Sleep, a system pause, or a clock adjustment can cause this.`);
+      if (gap >= 30_000 || gap < 0) {
+        lastGap = { at: now, duration: gap };
+        if (gap >= 30_000 && automation.running) {
+          automation.record('live', 'info', `Launcher heartbeat paused for about ${Math.round(gap / 1000)} seconds. Sleep, a system pause, or a clock adjustment can cause this.`);
+        }
       }
       if (previousPower !== awake.status) {
         previousPower = awake.status;
@@ -177,6 +181,7 @@ export function createDashboard({
       return response(res, 200, {
         desktop: admin, hasBurner: admin && automation.hasBurner(),
         runtime: { node: process.versions.node, platform: process.platform },
+        launcher: { startedAt, heartbeatAt, lastGap },
         testnetRuntime: testnetRuntime.state,
         walletBalance: walletBalance.view(automation.address, automation.balanceRevision),
         voucherBalance: voucherBalance.view(automation.address, automation.balanceRevision),
@@ -278,14 +283,12 @@ export function createDashboard({
     });
   });
   server.requestTimeout = 35_000;
-  if (awake.supported) {
-    const timer = setInterval(updateWakeRequest, 750);
-    timer.unref();
-    server.on('close', () => {
-      clearInterval(timer);
-      awake.setWanted(false);
-    });
-  }
+  const timer = setInterval(updateWakeRequest, 750);
+  timer.unref();
+  server.on('close', () => {
+    clearInterval(timer);
+    awake.setWanted(false);
+  });
   return { server, desktopUrl: local + '/#access=' + desktop, automation, testnetRuntime };
 }
 

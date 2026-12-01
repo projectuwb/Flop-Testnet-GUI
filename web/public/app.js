@@ -178,7 +178,8 @@ const statusHelp = {
   'Checking finality': 'The app is checking whether the existing claim’s transfer is final on testnet. It keeps the same signed request while it waits.',
   'Verifying miner and running inference': 'The app checks the burner balance and miner, then submits a session if it can proceed. The Inference tab shows the latest session step.',
   'Waiting for funds': 'The finalized burner balance is too low for the next session. With claims enabled, inference will check again when more funds arrive.',
-  'Finding a miner': 'The app checks current miner terms and the finalized burner balance.',
+  'Checking wallet balance': 'The app reads the finalized burner balance before it chooses a miner.',
+  'Finding a miner': 'The app checks current miner terms against the finalized burner balance.',
   'Waiting for a miner': 'No eligible miner was ready. The app will refresh its checks and try again.',
   'Runtime update required': 'The installed SDK cannot sign on the current Testnet runtime. Install a compatible FLOP Console update. Claims and balance checks can continue.',
   'Checking miner settlement': 'The app is checking the original channel. It can choose a replacement after a confirmed settlement or refund.',
@@ -218,7 +219,12 @@ function renderWorkflow(id, label, flow, idleDetail = '') {
   el(id + '-info').disabled = false;
   el(id + '-status').className = 'badge ' + (flow.status === 'Needs attention' ? 'bad' : flow.issue ? 'warn' : flow.active ? 'good' : '');
   text(id + '-detail', flow.issue || idleDetail);
-  text(id + '-next', flow.due && flow.due > Date.now() + 2_000 ? 'Next check ' + time.format(flow.due) : '');
+  const checks = [
+    flow.busy && flow.lastCheckStarted ? 'Checking since ' + time.format(flow.lastCheckStarted)
+      : flow.lastCheckFinished ? 'Last check ' + time.format(flow.lastCheckFinished) : '',
+    flow.due ? 'Next check ' + time.format(flow.due) : '',
+  ];
+  text(id + '-next', checks.filter(Boolean).join(' · '));
   if (openStatusHelp === id) renderStatusHelp(label, flow);
 }
 
@@ -237,7 +243,7 @@ function render() {
     idle: power.enabled ? 'Windows will stay awake when the runner starts.' : '',
     starting: 'Requesting Windows awake mode…',
     active: 'Windows awake mode is active. Your screen can turn off.',
-    failed: 'Windows awake mode failed. Use Windows power settings to keep the laptop awake.',
+    failed: 'Windows awake mode failed. The launcher will retry while automation runs.',
   };
   text('power-status', connected ? powerMessages[power.status] : 'Reconnect to the launcher to change this setting.');
   el('power-status').classList.toggle('bad', connected && power.status === 'failed');
@@ -404,7 +410,7 @@ async function subwallet() {
 }
 
 el('copy-diagnostics').onclick = async () => {
-  const { runtime, live } = snapshot ?? {};
+  const { runtime, live, launcher } = snapshot ?? {};
   const workflow = live?.latestInference;
   const balance = snapshot?.walletBalance;
   const vouchers = snapshot?.voucherBalance;
@@ -415,6 +421,9 @@ el('copy-diagnostics').onclick = async () => {
     ...(!live ? [] : [['Claims', live.claimRun], ['Inference', live.inferenceRun]].flatMap(([label, flow]) => [
       label + ': ' + flow.status + (flow.active ? ' (enabled)' : ''),
       ...(flow.issue ? [label + ' detail: ' + flow.issue + (flow.issueCode ? ' · ' + flow.issueCode : '')] : []),
+      ...(flow.lastCheckStarted ? [label + ' checks started this run: ' + flow.checks + ' · latest ' + new Date(flow.lastCheckStarted).toISOString()] : []),
+      ...(flow.lastCheckFinished ? [label + ' last check finished: ' + new Date(flow.lastCheckFinished).toISOString()] : []),
+      ...(flow.busy ? [label + ' check in progress'] : []),
       ...(flow.due ? [label + ' next check: ' + new Date(flow.due).toISOString()] : []),
     ])),
     ...(runtime ? ['Laptop: ' + runtime.platform + ' · Node ' + runtime.node] : []),
@@ -423,6 +432,10 @@ el('copy-diagnostics').onclick = async () => {
       ...(network.issue ? [network.issue] : [])] : []),
     'Dashboard connection: ' + (connectionIssue || 'connected'),
     ...(lastContact ? ['Last dashboard reply: ' + new Date(lastContact).toISOString()] : []),
+    ...(launcher ? ['Launcher started: ' + new Date(launcher.startedAt).toISOString(),
+      'Launcher heartbeat: ' + new Date(launcher.heartbeatAt).toISOString()] : []),
+    ...(launcher?.lastGap ? ['Launcher heartbeat gap: ' + Math.round(launcher.lastGap.duration / 1000) +
+      ' seconds · detected ' + new Date(launcher.lastGap.at).toISOString()] : []),
     ...(snapshot?.power?.supported ? ['Windows awake request: ' + snapshot.power.status + (snapshot.power.enabled ? ' (enabled)' : ' (disabled)') +
       (snapshot.power.changedAt ? ' · changed ' + new Date(snapshot.power.changedAt).toISOString() : '')] : []),
     ...(live?.lastFaucetCheck ? ['Last runner faucet check: ' + new Date(live.lastFaucetCheck).toISOString()] : []),

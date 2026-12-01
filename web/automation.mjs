@@ -26,7 +26,8 @@ const TESTNET_STEPS = {
   finality: 'Claim confirmation', inference: 'Inference', receipt: 'Inference settlement',
 };
 const emptyRun = () => ({ active: false, busy: false, status: 'Stopped', steps: {} });
-const publicRun = ({ active, busy, status, issue, issueCode, due }) => ({ active, busy, status, issue, issueCode, due });
+const publicRun = ({ active, busy, status, issue, issueCode, due, checks, lastCheckStarted, lastCheckFinished }) =>
+  ({ active, busy, status, issue, issueCode, due, checks, lastCheckStarted, lastCheckFinished });
 const credentialId = key => createHash('sha256').update(key).digest('hex');
 const readBalance = createBalanceReader();
 
@@ -389,7 +390,7 @@ export class Automation {
     const current = run.inferenceStartedAt && previous?.startedAt === run.inferenceStartedAt
       ? previous : {
         address: this.address, phase, route: run.options.route, mode: run.options.manual ? 'Manual' : 'Automatic',
-        startedAt: Date.now(), cost: run.options.cost, history: [],
+        startedAt: Date.now(), cost: run.options.useWalletBalance ? null : run.options.cost, history: [],
       };
     run.inferenceStartedAt = current.startedAt;
     const at = Date.now();
@@ -463,7 +464,8 @@ export class Automation {
     if (!this.running) this.stats = emptyStats();
     if (startClaim) {
       Object.assign(claimRun, emptyRun(), { active: true, status: 'Starting', started: Date.now(),
-        pendingChecks: 0, faucetFailures: 0, issue: null, issueCode: null, lastFaucetCheck: null, lastClaimCheck: null });
+        pendingChecks: 0, faucetFailures: 0, issue: null, issueCode: null, lastFaucetCheck: null, lastClaimCheck: null,
+        checks: 0, lastCheckStarted: null, lastCheckFinished: null });
       this.report('wallet', 'done', this.db.live.wallet.kind === 'laptop' ? 'Laptop burner selected' : 'SubWallet selected');
       this.record('live', 'info', 'Claim monitoring started.');
       this.schedule('live', 0);
@@ -471,7 +473,8 @@ export class Automation {
     if (startInference) {
       if (!settings.resume && !settings.useWalletBalance) this.db.live.inferenceCeiling = settings.cost;
       Object.assign(inferenceRun, emptyRun(), { active: true, status: 'Starting', started: Date.now(),
-        sessions: 0, gatewayChecks: 0, minerRefunds: 0, reservedMicros: 0, issue: null, issueCode: null, inferenceStartedAt: null, options: settings });
+        sessions: 0, gatewayChecks: 0, minerRefunds: 0, reservedMicros: 0, issue: null, issueCode: null, inferenceStartedAt: null,
+        checks: 0, lastCheckStarted: null, lastCheckFinished: null, options: settings });
       this.record('live', 'info', settings.resume ? 'Checking saved gateway receipt.' : settings.manual
         ? 'Manual inference requested.' : 'Burner inference automation started.');
       this.schedule('inference', 0);
@@ -543,6 +546,8 @@ export class Automation {
     const run = this.runs[mode];
     if (!run.active || run.busy) return;
     run.busy = true;
+    run.checks++;
+    run.lastCheckStarted = Date.now();
     run.due = null;
     try {
       if (mode === 'live') await this.liveStep(run);
@@ -610,6 +615,7 @@ export class Automation {
       this.record('live', 'error', description);
       this.stopWorkflow(mode, 'Needs attention');
     } finally {
+      run.lastCheckFinished = Date.now();
       run.busy = false;
       if (!run.active) {
         run.status = run.stoppedStatus;
@@ -670,13 +676,17 @@ export class Automation {
   }
 
   async tryMiners(run, claim) {
-    run.status = 'Finding a miner';
-    await this.miners.refresh();
+    run.status = 'Checking wallet balance';
     const ceiling = run.options.useWalletBalance ? Infinity : run.options.cost;
     const balance = run.options.useWalletBalance && this.upstream.readBalance
-      ? BigInt(await this.upstream.readBalance(this.address).catch(() => {
-        throw new TestnetError('INFERENCE_RPC_UNREACHABLE', 'Could not read the finalized balance to choose a miner.');
+      ? BigInt(await this.upstream.readBalance(this.address).catch(error => {
+        const detail = error instanceof TestnetError ? ' ' + error.message : '';
+        throw new TestnetError('INFERENCE_RPC_UNREACHABLE', 'Could not read the finalized balance to choose a miner.' + detail);
       })) : null;
+    if (!run.active) return true;
+    run.status = 'Finding a miner';
+    await this.miners.refresh();
+    if (!run.active) return true;
     const ranked = () => this.miners.candidateList(ceiling, claim.provenMiners, claim.preferredMiner, this.address);
     const shortlist = () => ranked().filter(entry => balance === null || flopRaw(entry.minimum) < balance);
     await Promise.all(shortlist().slice(0, 3).map(entry => this.miners.chainStatus(entry)));

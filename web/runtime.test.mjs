@@ -110,3 +110,12 @@ test('the read-only wallet balance uses the finalized block and verifies the cha
   await assert.rejects(createBalanceReader(async () => ({ ...readOnlyApi, genesisHash: { toHex: () => 'wrong' } }))('test-wallet'),
     { code: 'BALANCE_GENESIS_MISMATCH' });
 });
+
+test('the finalized balance reader preserves the RPC failure through Polkadot initialization', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+  await assert.rejects(createBalanceReader()('test-wallet'), error => {
+    assert.equal(error.code, 'HTTP_503');
+    assert.match(error.message, /Finalized account RPC \(\w+\) returned HTTP 503/);
+    return true;
+  });
+});

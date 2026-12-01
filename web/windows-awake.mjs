@@ -3,6 +3,8 @@ import { win32 } from 'node:path';
 
 const powershell = win32.join(process.env.SystemRoot || 'C:\\Windows',
   'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+const START_TIMEOUT = 30_000;
+const RETRY_DELAY = 60_000;
 
 export function awakeCommand(parentId) {
   const program = `
@@ -40,9 +42,10 @@ export class WindowsAwake {
 
   setWanted(wanted) {
     wanted = this.supported && wanted;
-    if (this.wanted === wanted) return;
+    if (this.wanted === wanted && (!wanted || this.status !== 'failed' || Date.now() < this.retryAt)) return;
     this.wanted = wanted;
     if (!wanted) {
+      clearTimeout(this.startupTimer);
       const child = this.child;
       this.child = null;
       this.status = 'idle';
@@ -59,14 +62,24 @@ export class WindowsAwake {
     child.stdout.on('data', chunk => {
       if (this.child !== child) return;
       output = (output + chunk).slice(-128);
-      if (output.includes('ready')) this.status = 'active';
+      if (output.includes('ready')) {
+        clearTimeout(this.startupTimer);
+        this.status = 'active';
+      }
     });
     const fail = () => {
       if (this.child !== child) return;
+      clearTimeout(this.startupTimer);
       this.child = null;
       this.status = 'failed';
+      this.retryAt = Date.now() + RETRY_DELAY;
     };
     child.once('error', fail);
     child.once('exit', fail);
+    this.startupTimer = setTimeout(() => {
+      fail();
+      child.kill();
+    }, START_TIMEOUT);
+    this.startupTimer.unref();
   }
 }

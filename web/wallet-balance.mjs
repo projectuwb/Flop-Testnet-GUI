@@ -21,20 +21,29 @@ async function connectBalanceRpc() {
   // compatibility gate still applies to every signed inference operation.
   class BalanceProvider extends HttpProvider {
     sequence = 0;
+    initializing = true;
+    initializationError;
 
     async send(method, params) {
       const id = ++this.sequence;
-      const { response, data } = await requestJson('Wallet balance RPC', RPC, {
-        body: { jsonrpc: '2.0', id, method, params }, timeout: 10_000,
-      });
-      if (!response.ok) throw new TestnetError('HTTP_' + response.status, 'Wallet balance RPC returned HTTP ' + response.status + '.');
-      if (data.id !== id || !Object.hasOwn(data, 'result')) {
-        throw new TestnetError('BALANCE_RPC_RESPONSE', 'The testnet RPC did not return a usable balance response.');
+      const service = 'Finalized account RPC (' + method + ')';
+      try {
+        const { response, data } = await requestJson(service, RPC, {
+          body: { jsonrpc: '2.0', id, method, params }, timeout: 10_000,
+        });
+        if (!response.ok) throw new TestnetError('HTTP_' + response.status, service + ' returned HTTP ' + response.status + '.');
+        if (data.id !== id || !Object.hasOwn(data, 'result')) {
+          throw new TestnetError('BALANCE_RPC_RESPONSE', service + ' did not return a usable response.');
+        }
+        return data.result;
+      } catch (error) {
+        if (this.initializing && error instanceof TestnetError) this.initializationError ??= error;
+        throw error;
       }
-      return data.result;
     }
   }
-  const api = new ApiPromise({ provider: new BalanceProvider(RPC), noInitWarn: true, throwOnConnect: true });
+  const provider = new BalanceProvider(RPC);
+  const api = new ApiPromise({ provider, noInitWarn: true, throwOnConnect: true });
   let timer;
   try {
     return await Promise.race([api.isReadyOrError, new Promise((_, reject) => {
@@ -42,8 +51,10 @@ async function connectBalanceRpc() {
     })]);
   } catch (error) {
     await api.disconnect().catch(() => {});
-    throw error;
+    throw provider.initializationError ?? error;
   } finally {
+    provider.initializing = false;
+    provider.initializationError = undefined;
     clearTimeout(timer);
   }
 }

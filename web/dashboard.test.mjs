@@ -167,6 +167,33 @@ test('an unsupported runtime pauses signed inference while claims stay enabled',
   assert.equal(run.inferenceRun.issueCode, 'RUNTIME_INCOMPATIBLE');
 });
 
+test('automatic inference records repeated balance retries without refreshing miners or flooding activity', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const { runner } = fixture(t, {
+    readBalance: async () => {
+      throw new TestnetError('TIMEOUT', 'Finalized account RPC (chain_getFinalizedHead) timed out.');
+    },
+    runInference: async () => assert.fail('Inference requires a verified balance'),
+  });
+  t.mock.method(runner.miners, 'refresh', async () => assert.fail('The wallet balance must be checked first'));
+  runner.createBurner();
+  runner.startWorkflows('inference', { route: 'direct', drain: true, useWalletBalance: true });
+  t.mock.timers.tick(1);
+  await new Promise(setImmediate);
+  const first = runner.view('live').inferenceRun;
+  assert.equal(first.checks, 1);
+  assert.equal(first.status, 'Waiting for testnet');
+  assert.match(first.issue, /chain_getFinalizedHead/);
+  t.mock.timers.tick(first.due - Date.now());
+  await new Promise(setImmediate);
+  const second = runner.view('live');
+  assert.equal(second.inferenceRun.checks, 2);
+  assert.ok(second.inferenceRun.lastCheckFinished > first.lastCheckFinished);
+  assert.ok(second.inferenceRun.due > first.due);
+  assert.equal(second.latestInference.cost, null);
+  assert.equal(second.events.filter(event => event.level === 'error').length, 1);
+});
+
 test('a spend refusal pauses new claims until direct inference settles, then claims can resume', async t => {
   let submissions = 0;
   let settle;
@@ -352,6 +379,33 @@ test('Windows awake mode requests system activity and releases it when the runne
   power.setWanted(false);
   assert.ok(terminated);
   assert.equal(power.status, 'idle');
+});
+
+test('the Windows awake helper retries after an unexpected exit', async t => {
+  const [{ EventEmitter }, { PassThrough }, { WindowsAwake }] = await Promise.all([
+    import('node:events'), import('node:stream'), import('./windows-awake.mjs'),
+  ]);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const children = [];
+  const power = new WindowsAwake({ supported: true, launch: () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.kill = () => child.emit('exit');
+    children.push(child);
+    return child;
+  } });
+  power.setWanted(true);
+  children[0].stdout.write('ready\r\n');
+  children[0].emit('exit');
+  assert.equal(power.status, 'failed');
+  power.setWanted(true);
+  assert.equal(children.length, 1);
+  t.mock.timers.tick(60_000);
+  power.setWanted(true);
+  assert.equal(children.length, 2);
+  children[1].stdout.write('ready\r\n');
+  assert.equal(power.status, 'active');
+  power.setWanted(false);
 });
 
 test('the burner private-key export imports into an Ed25519 keyring with the same address', async t => {
