@@ -978,7 +978,7 @@ export class Automation {
     const claim = this.claim;
     if (claim.next && claim.next > Date.now() && !claim.request?.signature) {
       const quota = claim.condition?.kind === 'quota';
-      run.status = quota ? 'Waiting for quota' : 'Cooling down';
+      run.status = claim.condition?.code === 'faucet_busy' ? 'Waiting for faucet' : quota ? 'Waiting for quota' : 'Cooling down';
       run.issue = claim.condition?.message ?? 'Waiting for the faucet cooldown to end.';
       run.issueCode = claim.condition?.code ?? 'address_cooldown';
       if (!run.steps?.claim || claim.condition) this.report('claim', 'waiting', run.issue, run.issueCode);
@@ -1066,19 +1066,38 @@ export class Automation {
     this.report(resuming ? 'finality' : 'claim', 'working',
       resuming ? 'Checking the original signed request' : 'Sending the signed claim to the faucet');
     request.submitted = true;
-    if (claim.paidInference?.at > (claim.grantConfirmedAt ?? 0)) {
-      claim.spendProofsChecked = [...new Set([...(claim.spendProofsChecked ?? []), claim.paidInference.id])].slice(-24);
-    }
+    const spendProof = claim.paidInference;
     this.save();
     run.lastClaimCheck = Date.now();
     const result = await this.upstream.submitClaim(request);
     if (result.tx) request.tx = result.tx;
+    if (result.stage === 'busy' && !request.tx) {
+      const wasBusy = claim.condition?.code === result.code;
+      delete claim.request;
+      claim.next = Date.now() + result.delay;
+      claim.condition = { code: result.code, message: result.message };
+      run.pendingChecks = 0;
+      run.status = 'Waiting for faucet';
+      run.issue = result.message;
+      run.issueCode = result.code;
+      this.report('claim', 'waiting', result.message, result.code);
+      this.report('finality', 'waiting', 'The faucet confirmed the request was unpaid.', result.code);
+      if (!wasBusy) this.record('live', 'info', result.message);
+      else this.save();
+      this.schedule('live', result.delay);
+      return;
+    }
+    if (spendProof?.at > (claim.grantConfirmedAt ?? 0)) {
+      claim.spendProofsChecked = [...new Set([...(claim.spendProofsChecked ?? []), spendProof.id])].slice(-24);
+    }
     if (result.stage === 'finalized') {
       this.completeClaim(run, claim, request, result, 'Faucet finalized');
       return;
     }
-    if (result.stage === 'pending' || (resuming && (request.tx || result.stage !== 'condition'))) {
-      run.issue = result.stage === 'pending' ? result.message : result.message + ' The original signed claim is still saved.';
+    if (result.stage === 'pending' || result.stage === 'busy' || (resuming && (request.tx || result.stage !== 'condition'))) {
+      run.issue = result.stage === 'pending' ? result.message : result.stage === 'busy'
+        ? 'The faucet queue is full. The previously reported transaction is still saved for finality checks.'
+        : result.message + ' The original signed claim is still saved.';
       run.status = 'Checking finality';
       run.issueCode = result.code ?? null;
       this.report('claim', request.tx ? 'done' : 'waiting', request.tx ? 'The faucet issued a transaction.' : 'Preserving the signed claim while the outcome is unknown.');

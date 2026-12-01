@@ -607,6 +607,42 @@ test('the signed claim response exposes an included transfer and backs off an up
   assert.match(down.message, /HTTP 503 \(warming\)/);
 });
 
+test('an explicit faucet_busy refusal waits across a restart and replaces only the unpaid nonce', async t => {
+  const sent = [];
+  const upstream = {
+    preflight: async () => ({ grant: 10 }),
+    submitClaim: async request => {
+      sent.push(request.nonce);
+      return submitClaim(request, async () => sent.length === 1
+        ? Response.json({ success: false, reason: 'faucet_busy', retryAfterSeconds: 120 }, {
+          status: 503, headers: { 'Retry-After': '180' },
+        })
+        : Response.json({ status: 'included', txHash: TX }));
+    },
+  };
+  const { runner, directory } = fixture(t, upstream);
+  runner.createBurner();
+  runner.claim.paidInference = { id: TX, at: Date.now() };
+  runner.startWorkflows('claims');
+  await until(() => runner.view('live').claimRun.status === 'Waiting for faucet');
+  assert.ok(runner.claim.next >= Date.now() + 178_000);
+  assert.equal(runner.claim.request, undefined);
+  assert.equal(runner.claim.spendProofsChecked, undefined);
+  runner.stop('live');
+  const restored = new Automation(directory, upstream);
+  t.after(() => restored.stop('live'));
+  restored.startWorkflows('claims');
+  await until(() => restored.view('live').claimRun.status === 'Waiting for faucet');
+  assert.equal(sent.length, 1);
+  restored.claim.next = Date.now() - 1;
+  await restored.step('live');
+  assert.equal(sent.length, 2);
+  assert.ok(BigInt(sent[1]) > BigInt(sent[0]));
+  assert.equal(restored.claim.request.tx, TX);
+  await restored.step('live');
+  assert.equal(sent[2], sent[1]);
+});
+
 test('a timeout during pending claim recovery keeps the runner active and reuses the signed request', async t => {
   const sent = [];
   const mode = [];

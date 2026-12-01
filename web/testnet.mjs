@@ -229,6 +229,11 @@ export async function submitClaim({ address, nonce, signature }, fetcher = fetch
   if (response.ok && data.success === true && tx && status === 'finalized' && grant) {
     return { stage: 'finalized', tx, grant, cooldown: cooldownMs(data.cooldownSeconds) };
   }
+  if (response.status === 503 && reason === 'faucet_busy' && data.success !== true && !data.txHash &&
+      !['included', 'finalized'].includes(status)) {
+    return { stage: 'busy', code: reason, delay: delay || STATUS_FALLBACK,
+      message: 'The faucet queue is full and confirmed this request was unpaid. A new signed claim will be sent after the retry wait.' };
+  }
   if (!tx && response.status >= 400 && response.status < 500 && ![408, 425].includes(response.status)) {
     if (reason === 'agent_spend_missing') return {
       stage: 'condition', kind: 'spend', code: reason, delay,
