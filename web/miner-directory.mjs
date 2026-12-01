@@ -9,6 +9,7 @@ const publishers = new Map([
   ['frederik-maker', { name: 'TensorMesh', host: /^edge-\d{2,3}\.f\.tensormesh\.app$/ }],
   ['joachimber', { name: 'FLOP Mesh', host: /^m\d{2,3}\.flopmesh\.com$/ }],
   ['AMCONSEIL', { name: 'Collectif FLOP', host: /^antju2?\.5-am\.fr$/ }],
+  ['BloodMaryDev', { name: 'Ambitious Labs', host: /^m\d{2}\.ambitiouslabs\.duckdns\.org$/ }],
 ]);
 const tensorMeshFeed = 'https://flop.tensormesh.app/api/miners';
 const seed = JSON.parse(readFileSync(new URL('./miners-seed.json', import.meta.url), 'utf8'));
@@ -45,19 +46,24 @@ export function parseOperatorListings(html) {
   let recognized = false;
   comments.sort((a, b) => Date.parse(a.lastEditedAt ?? a.createdAt) - Date.parse(b.lastEditedAt ?? b.createdAt));
   for (const comment of comments) {
+    const login = comment.author.login;
+    const operator = publishers.get(login);
+    const forceMinimum = login === 'BloodMaryDev'
+      ? /(?:for\s+`?--via force`?[,\s]+|force-open\s+minimum\s*[:=]?\s*)(?:please escrow at least\s+)?\*{0,2}`?(\d+(?:\.\d+)?)\s+FLOP/i.exec(comment.body)?.[1]
+      : undefined;
     const rows = comment.body.split('\n').filter(line => line.startsWith('|')).flatMap(line => {
       const fields = line.split('|').map(cell => cell.trim().replace(/^`|`$/g, ''));
       const miner = fields.find(cell => /^[1-9A-HJ-NP-Za-km-z]{46,50}$/.test(cell));
       const endpoint = fields.find(cell => cell.startsWith('https://'));
-      const model = fields.find(cell => /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(cell));
+      const model = fields.find(cell => /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(cell)) ??
+        (login === 'BloodMaryDev' && /\bqwen\/qwen3-4b\b/i.test(comment.body) ? 'qwen/qwen3-4b' : undefined);
       return miner && endpoint && model ? [[miner, endpoint, model]] : [];
     });
-    const reported = comment.body.match(/\bminimum(?: escrow)?\s+(?:is\s+)?(?:now\s+)?(\d+(?:\.\d+)?)\s+FLOP per (?:turn|session)/i);
-    const minimum = reported && flopMicros(reported[1]) > 0 ? Number(reported[1]) : null;
+    const reported = login === 'BloodMaryDev' ? forceMinimum
+      : /\bminimum(?: escrow)?\s+(?:is\s+)?(?:now\s+)?(\d+(?:\.\d+)?)\s+FLOP per (?:turn|session)/i.exec(comment.body)?.[1];
+    const minimum = flopMicros(reported) > 0 ? Number(reported) : null;
     const reportedAt = comment.lastEditedAt ?? comment.createdAt;
     if (!Number.isFinite(Date.parse(reportedAt))) continue;
-    const login = comment.author.login;
-    const operator = publishers.get(login);
     if (login === 'AMCONSEIL') {
       for (const listing of comment.body.split(/^\d+\. /m).slice(1)) {
         const model = /\b(qwen\/[a-z0-9.-]+)\b/i.exec(listing)?.[1];
@@ -72,10 +78,17 @@ export function parseOperatorListings(html) {
       reportedOnline: /open for direct|Testnet miners live/i.test(comment.body) }, operator);
     for (const entry of entries) {
       const prior = miners.get(entry.miner);
-      if (!prior || Date.parse(prior.reportedAt) <= Date.parse(reportedAt)) miners.set(entry.miner, entry);
+      if (!prior || Date.parse(prior.reportedAt) <= Date.parse(reportedAt)) {
+        // A table without current force-open terms may add a miner for manual use.
+        // An offer minimum must never overwrite an explicit force-open minimum.
+        if (login === 'BloodMaryDev' && prior && minimum === null) continue;
+        miners.set(entry.miner, entry);
+      }
     }
     recognized ||= entries.length > 0;
-    if (!entries.length && minimum !== null && login === 'frederik-maker' && /tensormesh/i.test(comment.body)) {
+    const fleetTerms = (login === 'frederik-maker' && !entries.length && /tensormesh/i.test(comment.body)) ||
+      (login === 'BloodMaryDev' && /all 17|our Qwen3-4B miners/i.test(comment.body));
+    if (minimum !== null && fleetTerms) {
       for (const [address, entry] of miners) {
         if (entry.operator !== operator.name || Date.parse(entry.reportedAt) > Date.parse(reportedAt)) continue;
         miners.set(address, { ...entry, minimum, terms, source: comment.url, reportedAt });

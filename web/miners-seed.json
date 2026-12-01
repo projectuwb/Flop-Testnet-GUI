@@ -379,5 +379,98 @@
         3.5
       ]
     ]
+  },
+  "BloodMaryDev": {
+    "source": "https://github.com/flop-labs/network/issues/1884#issuecomment-7287216694",
+    "reportedAt": "2026-11-30T18:01:48Z",
+    "minimum": 0.05,
+    "terms": "Published minimum for force-open. Signed offers have separate terms.",
+    "rows": [
+      [
+        "5Co1f2VngaWNTUQHP9GpL8wLX8XxvC5M1JwoGJHw278RBbF9",
+        "https://m07.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5GKgbC2GDq2SA2hNvwP56Pspqgt85fZGM4F4znpyNsSHWcPa",
+        "https://m08.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5G24JQ4bXogzYnqdYbKmYGaAkHE8x9ghtKoeTjTYVpHaYJaZ",
+        "https://m05.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5EXHrtNfHPFKaubSJphSSrdpBGXKoxXC9jNmH8MSC6Gu24vU",
+        "https://m01.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5FxHMsnxkKaspxWiXkDqNN7PXan6JE3jguJo2ocd9RGXRTxK",
+        "https://m02.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5FxGarqCxNjxCZ8eYUDXPFcsxYckKnhR4ckFH1PEoFBEmxGS",
+        "https://m03.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5FLLk4Lgdi6XPdHj1dcLPMnDnUvRvFrQGa3dmRosL9BTcovM",
+        "https://m04.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5GHD3qMdWY5NM1ue41VAcymuyuSKFY13oHS4JUEV3jju2AqS",
+        "https://m06.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5H6hMktNh169tGKWSxHvmfywBEZv21cxsjootGkkDXZ8Xx1u",
+        "https://m09.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5GWfv912XxFZ45xb6ij1kWBfyHpVBPwkgrjecnZGQ1KcYRjS",
+        "https://m10.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5HQoxHq3s2dP3jaW6Bsxh7dh4D4QTA3VbiCfLcdDzx3i5k2F",
+        "https://m11.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5DtQTVmhWTueXAN9GjenbKXEgQp2sdFuLUaSHuCCupJZQeGn",
+        "https://m12.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5F1qbb8ReZNYhqLAs5HkckPNkhtQnYWh3pMdthuqEEF61Gth",
+        "https://m13.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5CV1ASeGp4JRPdSFBdMGekUxogfMqzUM28dBxejVovSimxy4",
+        "https://m14.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5GTK5VsiGUEtHdNQFyJ8GcNLKsHmj2aujhQjumYS11gSFUPq",
+        "https://m15.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5Hpi6ingDQjR5CbL6iaoMbxWr1gHA6YLTmRgJNjDuzUucaaa",
+        "https://m16.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ],
+      [
+        "5G6bkwNbaXNiVR6Ag3e6pT6u9xsAZpSG5unaS1tBfGZTBfkr",
+        "https://m17.ambitiouslabs.duckdns.org",
+        "qwen/qwen3-4b"
+      ]
+    ]
   }
 }
