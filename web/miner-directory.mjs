@@ -5,6 +5,7 @@ import { flopMicros } from './inference-budget.mjs';
 import { requestJson, TestnetError } from './testnet.mjs';
 
 const listings = 'https://github.com/flop-labs/network/issues/1884';
+const directSessions = 'https://github.com/flop-labs/network/issues/1338';
 const publishers = new Map([
   ['frederik-maker', { name: 'TensorMesh', host: /^edge-\d{2,3}\.f\.tensormesh\.app$/ }],
   ['joachimber', { name: 'FLOP Mesh', host: /^m\d{2,3}\.flopmesh\.com$/ }],
@@ -36,8 +37,9 @@ export function parseOperatorListings(html) {
   const comments = [];
   function visit(value) {
     if (!value || typeof value !== 'object') return;
+    const source = /^https:\/\/github\.com\/flop-labs\/network\/issues\/(1884|1338)#issuecomment-\d+$/.exec(value.url);
     if (publishers.has(value.author?.login) && typeof value.body === 'string' &&
-        typeof value.url === 'string' && /^https:\/\/github\.com\/flop-labs\/network\/issues\/1884#issuecomment-\d+$/.test(value.url)) comments.push(value);
+        (source?.[1] === '1884' || (source?.[1] === '1338' && value.author.login === 'BloodMaryDev'))) comments.push(value);
     Object.values(value).forEach(visit);
   }
   for (const [, json] of documents) visit(JSON.parse(json));
@@ -48,6 +50,7 @@ export function parseOperatorListings(html) {
   for (const comment of comments) {
     const login = comment.author.login;
     const operator = publishers.get(login);
+    const directFleetUpdate = login === 'BloodMaryDev' && /17 Qwen3-4B Testnet miners open for direct sessions/i.test(comment.body);
     const forceMinimum = login === 'BloodMaryDev'
       ? /(?:for\s+`?--via force`?[,\s]+|force-open\s+minimum\s*[:=]?\s*)(?:please escrow at least\s+)?\*{0,2}`?(\d+(?:\.\d+)?)\s+FLOP/i.exec(comment.body)?.[1]
       : undefined;
@@ -59,7 +62,8 @@ export function parseOperatorListings(html) {
         (login === 'BloodMaryDev' && /\bqwen\/qwen3-4b\b/i.test(comment.body) ? 'qwen/qwen3-4b' : undefined);
       return miner && endpoint && model ? [[miner, endpoint, model]] : [];
     });
-    const reported = login === 'BloodMaryDev' ? forceMinimum
+    const reported = login === 'BloodMaryDev' ? forceMinimum ?? (directFleetUpdate
+      ? /\bminimum escrow (\d+(?:\.\d+)?)\s+FLOP/i.exec(comment.body)?.[1] : undefined)
       : /\bminimum(?: escrow)?\s+(?:is\s+)?(?:now\s+)?(\d+(?:\.\d+)?)\s+FLOP per (?:turn|session)/i.exec(comment.body)?.[1];
     const minimum = flopMicros(reported) > 0 ? Number(reported) : null;
     const reportedAt = comment.lastEditedAt ?? comment.createdAt;
@@ -87,7 +91,7 @@ export function parseOperatorListings(html) {
     }
     recognized ||= entries.length > 0;
     const fleetTerms = (login === 'frederik-maker' && !entries.length && /tensormesh/i.test(comment.body)) ||
-      (login === 'BloodMaryDev' && /all 17|our Qwen3-4B miners/i.test(comment.body));
+      (login === 'BloodMaryDev' && (directFleetUpdate || /all 17|our Qwen3-4B miners/i.test(comment.body)));
     if (minimum !== null && fleetTerms) {
       for (const [address, entry] of miners) {
         if (entry.operator !== operator.name || Date.parse(entry.reportedAt) > Date.parse(reportedAt)) continue;
@@ -141,7 +145,7 @@ export class MinerDirectory {
 
   async load() {
     try {
-      const pages = await Promise.allSettled([listings, listings + '?timeline_page=1'].map(async url => {
+      const pages = await Promise.allSettled([listings, listings + '?timeline_page=1', directSessions].map(async url => {
         const response = await this.fetcher(url, { redirect: 'error', signal: AbortSignal.timeout(9000) });
         if (!response.ok) throw new Error('HTTP ' + response.status);
         return response.text();

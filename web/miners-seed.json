@@ -381,10 +381,10 @@
     ]
   },
   "BloodMaryDev": {
-    "source": "https://github.com/flop-labs/network/issues/1884#issuecomment-7287216694",
-    "reportedAt": "2026-11-30T18:01:48Z",
-    "minimum": 0.05,
-    "terms": "Published minimum for force-open. Signed offers have separate terms.",
+    "source": "https://github.com/flop-labs/network/issues/1338#issuecomment-7314210988",
+    "reportedAt": "2026-12-01T14:24:52Z",
+    "minimum": 1.5,
+    "terms": "Operator’s published minimum for direct sessions. Signed offers have separate terms.",
     "rows": [
       [
         "5Co1f2VngaWNTUQHP9GpL8wLX8XxvC5M1JwoGJHw278RBbF9",

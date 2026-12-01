@@ -1012,7 +1012,7 @@ export class Automation {
     const minerLabel = miner.label ?? new URL(miner.endpoint).hostname;
     run.status = 'Verifying miner and running inference';
     this.traceInference(run, 'Checking readiness', `Checking ${minerLabel} and the finalized burner balance.`, {
-      model: miner.model, miner: miner.miner, minerLabel, cost, channel: null, output: null, code: null,
+      model: miner.model, miner: miner.miner, minerLabel, cost, channel: null, tx: undefined, spent: undefined, output: null, code: null,
     });
     this.report('inference', 'working', `Checking ${minerLabel} and the on-chain testnet balance.`);
     const key = this.readBurner();

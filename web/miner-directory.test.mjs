@@ -54,26 +54,31 @@ test('refresh reads paginated operator listings and uses newer minimums without 
     return new Response(published([operatorComment('TensorMesh update. Minimum escrow 0.01 FLOP per turn.', 'unrelated')]));
   });
   await updates.refresh();
-  assert.equal(fetched.length, 3);
+  assert.equal(fetched.length, 4);
   assert.ok(updates.checkedAt);
   assert.equal(updates.entries.length, 88);
   assert.equal(updates.entries[0].minimum, 1.2);
-  assert.equal(updates.candidateList(0.1).length, 17);
-  assert.equal(updates.candidateList(1.2).length, 58);
+  assert.equal(updates.candidateList(0.1).length, 0);
+  assert.equal(updates.candidateList(1.2).length, 41);
 });
 
-test('Ambitious Labs force-open terms govern automatic sessions even when signed offers cost more', () => {
+test('route-specific terms take precedence and newer direct pricing replaces the Ambitious Labs listing', () => {
   const directory = new MinerDirectory();
   const entry = directory.entries.find(row => row.operator === 'Ambitious Labs');
-  assert.equal(entry.label, 'm07');
-  assert.equal(entry.minimum, 0.05);
-  const listing = operatorComment('All 17 Qwen3-4B miners serve qwen/qwen3-4b. ' +
-    'Signed offers carry a 0.9 FLOP minimum escrow. For `--via force`, please escrow at least 0.06 FLOP.', 'BloodMaryDev');
-  const offerOnly = { ...listing, createdAt: '2026-12-01T01:00:00Z', body: 'Signed offers have a minimum of 0.9 FLOP.\n' +
+  assert.equal(entry.minimum, 1.5);
+  const listing = { ...operatorComment('All 17 Qwen3-4B miners serve qwen/qwen3-4b. ' +
+    'Signed offers carry a 1.9 FLOP minimum escrow. For `--via force`, please escrow at least 1.6 FLOP.', 'BloodMaryDev'),
+    createdAt: '2026-12-01T15:00:00Z' };
+  const offerOnly = { ...listing, createdAt: '2026-12-01T16:00:00Z', body: 'Signed offers have a minimum of 1.9 FLOP.\n' +
     `| ${entry.miner} | ${entry.endpoint} | ${entry.model} |` };
   const entries = parseOperatorListings(published([offerOnly, listing]));
-  assert.equal(entries.find(row => row.miner === entry.miner).minimum, 0.06);
-  assert.equal(directory.candidateList(0.827).filter(row => row.operator === 'Ambitious Labs').length, 17);
+  assert.equal(entries.find(row => row.miner === entry.miner).minimum, 1.6);
+  const direct = { ...listing, createdAt: '2026-12-01T17:00:00Z',
+    url: 'https://github.com/flop-labs/network/issues/1338#issuecomment-2',
+    body: 'ambitiouslabs: 17 Qwen3-4B Testnet miners open for direct sessions (`qwen/qwen3-4b`, minimum escrow 2 FLOP, `--max-duration 1200`).' };
+  assert.ok(parseOperatorListings(published([offerOnly, listing, direct]))
+    .filter(row => row.operator === 'Ambitious Labs').every(row => row.minimum === 2 && row.source === direct.url));
+  assert.equal(directory.candidateList(0.827).some(row => row.operator === 'Ambitious Labs'), false);
 });
 
 async function until(predicate) {
@@ -96,22 +101,21 @@ function runnerFixture(t, upstream, miners) {
   return runner;
 }
 
-test('wallet-funded automation can select the verified low-minimum fleet with less than one FLOP', async t => {
+test('wallet-funded automation skips Ambitious Labs below its published minimum', async t => {
   const tried = [];
   const miners = new MinerDirectory(async url => url.includes('/api/miners/') ? Response.json({
     isActive: true, work: { recentSessions: [{ paymentStatus: 'PAID', status: 'settled', updatedAt: Date.now() }] },
   }) : new Response('', { status: 503 }));
   const runner = runnerFixture(t, {
-    readBalance: async () => '922091095232544656',
-    runInference: async (entry, _key, { useWalletBalance, prepare }) => {
-      tried.push([entry.label, entry.model, entry.minimum, useWalletBalance]);
-      await prepare({ channelId: channel, miner: entry.miner, escrow: '827794078007544656' });
-      return { minerPaid: 0.2054, spent: 0.2054, tx: transaction, output: 'Verified reply.' };
+    readBalance: async () => '870105000000000000',
+    runInference: async entry => {
+      tried.push(entry);
+      return { needsFunds: true };
     },
   }, miners);
   runner.startWorkflows('inference', { route: 'direct', drain: true, useWalletBalance: true });
-  await until(() => runner.view('live').stats.inferences === 1);
-  assert.deepEqual(tried, [['m07', 'qwen/qwen3-4b', 0.05, true]]);
+  await until(() => runner.view('live').inferenceRun.status === 'Balance too low');
+  assert.ok(tried.every(entry => entry.operator !== 'Ambitious Labs'));
 });
 
 test('automatic mode rotates after a pre-submission failure and reuses the paid miner within the ceiling', async t => {
@@ -139,9 +143,13 @@ test('an uncertain channel blocks rotation until the original refund is finalize
   const runner = runnerFixture(t, {
     runInference: async (entry, _key, { prepare }) => {
       tried.push(entry.label);
-      await prepare({ channelId: channel, miner: entry.miner, model: entry.model });
-      if (tried.length === 1) throw new Error('Connection lost after submission.');
-      return { spent: 0.01, minerPaid: 0.005, tx: transaction };
+      if (tried.length === 1) {
+        await prepare({ channelId: channel, miner: entry.miner, model: entry.model });
+        throw new Error('Connection lost after submission.');
+      }
+      await prepare({ channelId: '0x' + 'c'.repeat(64), miner: entry.miner, model: entry.model });
+      assert.equal(runner.view('live').latestInference.tx, undefined);
+      return { spent: 0.01, minerPaid: 0.005, tx: '0x' + 'd'.repeat(64) };
     },
     readMinerSettlement: async intent => {
       assert.equal(intent.channelId, channel);
