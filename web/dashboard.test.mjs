@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import test from 'node:test';
 import { Automation } from './automation.mjs';
 import { createDashboard } from './server.mjs';
-import { burnerAddress, CLAIM_PATH, GENESIS, preflight, signClaim, submitClaim, TestnetError } from './testnet.mjs';
+import { burnerAddress, challenge, CLAIM_PATH, GENESIS, preflight, signClaim, submitClaim, TestnetError, validateMobileSignature } from './testnet.mjs';
+import { importWallet } from './local-wallet.mjs';
 import { createGateway, GATEWAY } from './gateway.mjs';
 import { readPaidInference } from './claim-conditions.mjs';
 
@@ -323,6 +324,10 @@ test('a phone link pairs once, controls the runner, and cannot access laptop set
   assert.equal((await request('export-wallet', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
   assert.equal((await request('gateway', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
   assert.equal((await request('restore-preview', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
+  for (const path of ['import-wallet', 'select-wallet', 'unlock-wallet', 'lock-wallet']) {
+    assert.equal((await request(path, { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
+  }
+  assert.equal((await (await request('state?accounts=1', { auth: phoneToken, origin: mobileOrigin })).json()).accounts, undefined);
   assert.equal((await request('start', { auth: phoneToken, origin: 'https://other.example', body: { mode: 'demo' } })).status, 403);
   assert.equal((await request('start', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 200);
   assert.equal((await request('stop', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 200);
@@ -352,6 +357,81 @@ test('wallet backups restore the same burner and live recovery data without repl
   assert.equal(reopened.claim.request.nonce, '123');
   assert.equal(reopened.view('live').total.received, 10);
   await assert.rejects(target.restoreWallet(file, passphrase, original.address), /already has a live wallet/);
+});
+
+test('Android SubWallet batch import signs claims and inference, and keeps burner recovery separate', async t => {
+  const [{ Keyring }, { cryptoWaitReady, jsonEncrypt, mnemonicGenerate }] = await Promise.all([
+    import('@polkadot/keyring'), import('@polkadot/util-crypto'),
+  ]);
+  await cryptoWaitReady();
+  const ring = new Keyring({ type: 'sr25519', ss58Format: 42 });
+  const phrase = mnemonicGenerate();
+  const imported = ring.addFromMnemonic(phrase);
+  const sourcePassword = 'subwallet export password';
+  const password = 'the console master password';
+  const entry = imported.toJson(sourcePassword);
+  const file = JSON.stringify({
+    ...jsonEncrypt(Buffer.from(JSON.stringify([entry])), ['batch-pkcs8'], sourcePassword),
+    accounts: [{ address: entry.address, meta: {} }],
+  });
+  const fromPhrase = await importWallet({ address: imported.address, phrase });
+  assert.equal(fromPhrase.address, imported.address);
+  fromPhrase.lock();
+  const pending = '0x' + 'c'.repeat(64);
+  const { runner, directory } = fixture(t, {
+    preflight: async () => ({ grant: 10 }),
+    submitClaim: async request => {
+      assert.equal(request.address, imported.address);
+      await validateMobileSignature(request.address, challenge(request.address, request.nonce), request.signature);
+      return { stage: 'finalized', tx: TX, grant: 10 };
+    },
+    runInference: async (_, signer, { prepare }) => {
+      assert.equal(signer.address, imported.address);
+      assert.equal(signer.type, 'sr25519');
+      await prepare({ channelId: TX, agent: signer.address, escrow: '100000000000000000' });
+      return { spent: 0.1, minerPaid: 0.085, tx: TX, output: 'Verified reply.' };
+    },
+    readMinerSettlement: async () => assert.fail('Do not reconcile the burner while the imported wallet is selected'),
+  });
+  runner.createBurner();
+  const burner = runner.address;
+  runner.claim.inference = { intent: { channelId: pending, agent: burner } };
+  runner.db.live.total.received = 1;
+  runner.save();
+  await assert.rejects(runner.importLocalAccount({ address: ring.addFromMnemonic(mnemonicGenerate()).address, file, sourcePassword, password }), /contain the funded/);
+  await runner.importLocalAccount({ address: imported.address, file, sourcePassword, password });
+  assert.equal(runner.view('live').inferenceHold, null);
+  assert.equal(runner.view('live').total.received, 0);
+  assert.equal(runner.listAccounts().length, 2);
+  assert.doesNotMatch(readFileSync(runner.file, 'utf8'), new RegExp(phrase + '|PRIVATE KEY|' + password + '|' + sourcePassword));
+  runner.configureInference({ miner: burnerAddress(makeKey()), endpoint: 'https://example.org', model: 'mining/model' });
+  runner.startWorkflows('both', { route: 'direct', drain: true, useWalletBalance: true });
+  await until(() => runner.view('live').total.claims === 1 && runner.view('live').total.inferences === 1);
+  assert.throws(() => runner.selectAccount(burner), /Stop both/);
+  runner.stop('live');
+  const backup = JSON.stringify(await runner.backupWallet(password));
+  const reopened = new Automation(directory);
+  assert.equal(reopened.address, imported.address);
+  assert.equal(reopened.canSignLocally, false);
+  assert.throws(() => reopened.startWorkflows('claims'), /Unlock/);
+  await reopened.unlockLocalAccount(password);
+  assert.equal(reopened.canSignLocally, true);
+  reopened.selectAccount(burner);
+  assert.equal(reopened.view('live').inferenceHold, pending);
+  assert.equal(reopened.view('live').total.received, 1);
+  reopened.selectAccount(imported.address);
+  assert.equal(reopened.view('live').total.received, 10);
+  assert.equal(reopened.view('live').total.spent, 0.1);
+  assert.equal(reopened.canSignLocally, false);
+
+  const fresh = fixture(t).runner;
+  fresh.createBurner();
+  assert.deepEqual(await fresh.restoreWallet(backup, password), { address: imported.address });
+  await fresh.restoreWallet(backup, password, imported.address);
+  assert.equal(fresh.listAccounts().length, 2);
+  assert.equal(fresh.view('live').total.spent, 0.1);
+  await fresh.unlockLocalAccount(password);
+  assert.equal(fresh.canSignLocally, true);
 });
 
 test('Windows awake mode requests system activity and releases it when the runner stops', async () => {

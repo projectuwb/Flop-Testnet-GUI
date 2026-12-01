@@ -6,7 +6,7 @@ const number = new Intl.NumberFormat();
 const flopNumber = new Intl.NumberFormat(undefined, { maximumFractionDigits: 9 });
 const fragment = new URLSearchParams(location.hash.slice(1));
 let token = fragment.get('access') || sessionStorage.getItem('flop-access');
-let lifetime = false;
+let lifetime = false, view = 'console';
 let snapshot, busy = false, wallet;
 let reviewedBackup, previousSteps;
 let connected = false, lastContact, connectionIssue;
@@ -134,7 +134,7 @@ function events(items) {
   }
 }
 
-const routeLabels = { gateway: 'Gateway allowance', direct: 'Direct miner · burner balance' };
+const routeLabels = { gateway: 'Gateway allowance', direct: 'Direct miner · wallet balance' };
 
 function renderInference(workflow) {
   text('inference-status', workflow?.message ?? 'Every request shows its route, output and settlement status here.');
@@ -176,14 +176,14 @@ const statusHelp = {
   'Awaiting wallet': 'Open SubWallet and approve the signature to submit this claim.',
   'Submitting claim': 'The signed request is on its way to the faucet. The wallet balance updates after the grant is finalized.',
   'Checking finality': 'The app is checking whether the existing claim’s transfer is final on testnet. It keeps the same signed request while it waits.',
-  'Verifying miner and running inference': 'The app checks the burner balance and miner, then submits a session if it can proceed. The Inference tab shows the latest session step.',
+  'Verifying miner and running inference': 'The app checks the wallet balance and miner, then submits a session if it can proceed. The Inference tab shows the latest session step.',
   'Waiting for funds': 'The finalized burner balance is too low for the next session. With claims enabled, inference will check again when more funds arrive.',
-  'Checking wallet balance': 'The app reads the finalized burner balance before it chooses a miner.',
-  'Finding a miner': 'The app checks current miner terms against the finalized burner balance.',
+  'Checking wallet balance': 'The app reads the finalized wallet balance before it chooses a miner.',
+  'Finding a miner': 'The app checks current miner terms against the finalized wallet balance.',
   'Waiting for a miner': 'No eligible miner was ready. The app will refresh its checks and try again.',
   'Runtime update required': 'The installed SDK cannot sign on the current Testnet runtime. Install a compatible FLOP Console update. Claims and balance checks can continue.',
   'Checking miner settlement': 'The app is checking the original channel. It can choose a replacement after a confirmed settlement or refund.',
-  'Balance too low': 'Inference stopped because the finalized burner balance could not cover another session at this cap. After funding the burner, you can start inference again.',
+  'Balance too low': 'Inference stopped because the finalized wallet balance could not cover another session at this cap. After funding the wallet, you can start inference again.',
   'Waiting for testnet': 'The miner or a testnet service is temporarily unreachable. Inference stays enabled and will retry the check.',
   'Checking inference gateway': 'The app is checking the gateway and the testnet key’s allowance and model access.',
   'Waiting for gateway': 'The gateway is temporarily unavailable. Check the detail below for the service response.',
@@ -228,6 +228,57 @@ function renderWorkflow(id, label, flow, idleDetail = '') {
   if (openStatusHelp === id) renderStatusHelp(label, flow);
 }
 
+function walletLabel(wallet) {
+  return { laptop: 'Laptop burner', imported: 'Imported SubWallet', mobile: 'Connected SubWallet' }[wallet?.kind];
+}
+
+let accountsRendered;
+function renderAccounts(state, locked, importedLocked) {
+  const accounts = snapshot.accounts ?? [];
+  const fingerprint = JSON.stringify({ accounts, locked });
+  if (fingerprint !== accountsRendered) {
+    accountsRendered = fingerprint;
+    el('account-list').replaceChildren(...accounts.map(account => {
+      const row = document.createElement('div');
+      row.className = 'account-row';
+      const label = document.createElement('strong');
+      label.textContent = walletLabel(account) + (account.selected ? ' · Active' : '');
+      const address = document.createElement('p');
+      address.className = 'hint';
+      address.textContent = account.address;
+      const detail = document.createElement('p');
+      detail.className = 'hint';
+      const balance = account.balance;
+      detail.textContent = balance?.value === undefined ? 'Finalized balance unavailable'
+        : balance.value + ' FLOP' + (balance.status === 'verified' ? ' · verified' : ' · last verified');
+      row.append(label, address, detail);
+      if (!account.selected) {
+        const select = document.createElement('button');
+        select.type = 'button';
+        select.className = 'secondary';
+        select.textContent = 'Use this account';
+        select.disabled = locked;
+        select.onclick = act(async () => {
+          await api('select-wallet', { address: account.address });
+          clearRestorePreview();
+        });
+        row.append(select);
+      }
+      return row;
+    }));
+  }
+  show('burner', !snapshot.hasBurner);
+  el('burner').disabled = locked;
+  show('unlock-form', importedLocked);
+  show('lock-wallet', state.wallet?.kind === 'imported' && !importedLocked);
+  show('backup-form-details', ['laptop', 'imported'].includes(state.wallet?.kind));
+  for (const id of ['import-form', 'backup-form', 'restore-form', 'unlock-form']) {
+    for (const input of el(id).elements) input.disabled = locked;
+  }
+  el('lock-wallet').disabled = locked;
+  el('restore-wallet').disabled = locked;
+}
+
 function render() {
   for (const id of ['check-faucet', 'check-inference']) el(id).disabled = !connected || manualCheckBusy;
   el('refresh-catalog').disabled = !connected || catalogBusy;
@@ -265,21 +316,25 @@ function render() {
   show('approval', !!state.approval);
   el('approve').disabled = busy || !connected || !state.approval;
   const configured = !!state.wallet;
-  const walletLabel = state.wallet?.kind === 'laptop' ? 'Laptop burner' : 'SubWallet';
-  text('wallet-status', configured ? walletLabel + ' · ' + state.wallet.address : 'Choose a wallet to claim test FLOP.');
+  const walletName = walletLabel(state.wallet);
   const locked = !connected || busy || state.active || state.busy;
-  const laptopWallet = state.wallet?.kind === 'laptop';
+  const laptopWallet = state.canSignLocally;
+  const importedLocked = state.wallet?.kind === 'imported' && !laptopWallet;
+  text('wallet-status', configured ? walletName + ' · ' + state.wallet.address + (importedLocked ? ' · Locked' : '')
+    : 'Choose a wallet in Accounts or connect SubWallet.');
+  show('tab-accounts', snapshot.desktop);
+  if (view === 'accounts') renderAccounts(state, locked, importedLocked);
   const inferenceLocked = !connected || busy || inference.active || inference.busy;
   const needsRecovery = !inference.active && state.inferenceHold;
   if (document.activeElement !== el('cost') && !busy) el('cost').value = state.inferenceCeiling;
   renderWorkflow('claims', 'Claims', claims, state.pending && !claims.active ? 'A signed claim is saved for recovery.' : '');
   renderWorkflow('burner-inference', 'Inference', inference, needsRecovery ? 'Start inference to check the original channel before spending again.'
-    : !laptopWallet ? 'Select the laptop burner to run inference.'
+    : !laptopWallet ? 'Select and unlock a signing wallet in Accounts on the laptop.'
     : state.gatewayPending && !inference.active ? 'Check the saved gateway receipt in Inference.'
     : inference.active && state.latestInference?.minerLabel ? state.latestInference.minerLabel + ' · ' +
       (state.latestInference.cost == null ? 'Sizing from balance' : flopNumber.format(state.latestInference.cost) + ' FLOP escrow')
     : state.minerSelection === 'pinned' && state.inference ? state.inference.model + ' · Selected miner'
-    : 'Automatic miner selection · uses available burner balance');
+    : 'Automatic miner selection · uses available wallet balance');
   const lastPaid = state.lastPaidMiner;
   text('last-paid-miner', lastPaid ? `Last paid · ${lastPaid.label} · ${flopNumber.format(lastPaid.spent)} FLOP · ${time.format(lastPaid.at)}` : '');
   if (state.gatewayPending) el('route').value = 'gateway';
@@ -295,16 +350,16 @@ function render() {
     : state.gatewayPending
       ? 'A saved gateway request is awaiting its receipt.'
     : !laptopWallet
-      ? 'Select the laptop burner in Console to run inference.'
+      ? 'Select and unlock a signing wallet in Accounts on the laptop.'
       : el('route').value === 'direct'
-        ? state.minerSelection === 'pinned' ? 'Saved direct miner · ' + state.inference?.model : 'Automation sizes escrow from the burner balance and current miner terms.'
+        ? state.minerSelection === 'pinned' ? 'Saved direct miner · ' + state.inference?.model : 'Automation sizes escrow from the wallet balance and current miner terms.'
       : state.gatewayModel
         ? 'Saved gateway model · ' + state.gatewayModel
         : 'The gateway requires a testnet key. New keys can be requested after a finalized grant when enrollment is open.';
   text('inference-block', inferenceNote);
   text('route-help', laptopWallet ? el('route').value === 'gateway'
     ? 'Requests use your gateway key’s allowance.'
-    : 'Requests use the burner wallet’s test FLOP. Testnet transaction fees are additional.' : '');
+    : 'Requests use the selected wallet’s test FLOP. Testnet transaction fees are additional.' : '');
   const manualLocked = inferenceLocked || !laptopWallet || needsRecovery || state.gatewayPending;
   el('send-inference').disabled = manualLocked;
   el('manual-prompt').disabled = manualLocked;
@@ -318,15 +373,6 @@ function render() {
   }
   el('wallet').disabled = locked;
   el('use-account').disabled = locked;
-  el('burner').disabled = locked;
-  show('burner', snapshot.desktop);
-  show('backup-details', snapshot.desktop);
-  show('backup-form', snapshot.hasBurner);
-  show('export-form', snapshot.hasBurner);
-  for (const id of ['backup-form', 'restore-form', 'export-form']) {
-    for (const input of el(id).elements) input.disabled = locked;
-  }
-  el('restore-wallet').disabled = locked;
   show('pair-actions', snapshot.desktop);
   text('phone-status', snapshot.desktop
     ? 'Give your phone private access to this laptop’s dashboard.'
@@ -334,7 +380,7 @@ function render() {
   const faded = !connected || busy;
   text('toggle-claims', claims.active ? 'Stop claims' : 'Start claims');
   text('toggle-inference', inference.active ? 'Stop inference' : 'Start inference');
-  el('toggle-claims').disabled = faded || !configured || (!claims.active && claims.busy);
+  el('toggle-claims').disabled = faded || !configured || importedLocked || (!claims.active && claims.busy);
   el('toggle-inference').disabled = faded || (!inference.active && (!laptopWallet || inference.busy));
   el('start-both').disabled = faded || !laptopWallet || (!claims.active && claims.busy) ||
     (!inference.active && inference.busy) || (claims.active && inference.active);
@@ -371,7 +417,7 @@ function render() {
 }
 
 async function refresh() {
-  const data = await api('state');
+  const data = await api(view === 'accounts' ? 'state?accounts=1' : 'state');
   snapshot = data;
   connected = true;
   lastContact = Date.now();
@@ -430,6 +476,7 @@ el('copy-diagnostics').onclick = async () => {
     ...(network ? ['Testnet runtime check: ' + (network.spec ?? 'unknown') + ' · SDK ' + network.sdkVersion + ' · ' + network.status,
       ...(network.checkedAt ? ['Runtime checked: ' + new Date(network.checkedAt).toISOString()] : []),
       ...(network.issue ? [network.issue] : [])] : []),
+    ...(live?.wallet ? ['Selected wallet: ' + walletLabel(live.wallet) + ' · ' + live.wallet.address] : []),
     'Dashboard connection: ' + (connectionIssue || 'connected'),
     ...(lastContact ? ['Last dashboard reply: ' + new Date(lastContact).toISOString()] : []),
     ...(launcher ? ['Launcher started: ' + new Date(launcher.startedAt).toISOString(),
@@ -443,13 +490,13 @@ el('copy-diagnostics').onclick = async () => {
     ...(live?.pending ? ['Claim recovery: original signed request saved' + (live.tx ? ' · public transaction ' + live.tx : '')] : []),
     ...(lastManualCheck ? ['Manual check: ' + lastManualCheck] : []),
     ...(lastInferenceCheck ? ['Inference readiness: ' + lastInferenceCheck] : []),
-    ...(balance?.value === undefined ? [] : ['Burner or selected wallet balance: ' + balance.value + ' test FLOP · ' + balance.status]),
+    ...(balance?.value === undefined ? [] : ['Selected wallet balance: ' + balance.value + ' test FLOP · ' + balance.status]),
     ...(balance?.issue ? ['Wallet balance check: ' + balance.issue + ' · ' + balance.issueCode] : []),
     ...(vouchers?.value === undefined ? [] : ['Testnet agent vouchers: ' + vouchers.value + ' · atomic units ' + vouchers.raw +
       (vouchers.cutoff ? ' · activation block ' + vouchers.cutoff : '') + ' · ' + vouchers.status]),
     ...(vouchers?.issue ? ['Voucher balance check: ' + vouchers.issue + ' · ' + vouchers.issueCode] : []),
     ...(live ? ['Current run totals: ' + live.stats.received + ' FLOP claimed · ' + live.stats.inferences +
-      ' settled inference sessions · ' + live.stats.spent + ' FLOP spent from burner · ' + (live.stats.gatewaySpent ?? 0) + ' gateway FLOP used'] : []),
+      ' settled inference sessions · ' + live.stats.spent + ' FLOP spent from selected wallet · ' + (live.stats.gatewaySpent ?? 0) + ' gateway FLOP used'] : []),
     ...(live?.options ? ['Inference settings: ' + routeLabels[live.options.route] + ' · ' +
       (live.options.useWalletBalance ? 'maximum affordable escrow' : live.options.cost + ' FLOP ceiling per session') +
       (live.options.route === 'direct' ? ' · ' + live.options.selection : '')] : []),
@@ -524,8 +571,8 @@ function renderMinerChoice(locked) {
   const stamp = value => value ? time.format(value) : 'Unknown';
   const ceiling = el('cost').valueAsNumber;
   const suggestion = entry.minimum === null ? 'Published minimum unknown. Confirm the terms with the operator before selecting.'
-    : entry.minimum > ceiling ? 'The minimum exceeds your manual request ceiling. Automation sizes the session from the burner balance.'
-    : 'Automation sizes the session from the burner balance. Manual ceiling ' + ceiling + ' test FLOP.';
+    : entry.minimum > ceiling ? 'The minimum exceeds your manual request ceiling. Automation sizes the session from the wallet balance.'
+    : 'Automation sizes the session from the wallet balance. Manual ceiling ' + ceiling + ' test FLOP.';
   text('miner-suggestion', [suggestion, entry.terms].filter(Boolean).join(' '));
   el('miner-source').href = entry.source;
   const facts = [
@@ -609,7 +656,8 @@ async function loadCatalog() {
 }
 
 function selectTab(next) {
-  for (const tab of ['console', 'inference']) {
+  view = next;
+  for (const tab of ['console', 'inference', 'accounts']) {
     show(tab + '-view', tab === next);
     el('tab-' + tab).setAttribute('aria-pressed', String(tab === next));
   }
@@ -618,6 +666,10 @@ function selectTab(next) {
 }
 el('tab-console').onclick = () => selectTab('console');
 el('tab-inference').onclick = () => selectTab('inference');
+el('tab-accounts').onclick = () => {
+  selectTab('accounts');
+  void refresh().catch(disconnected);
+};
 el('refresh-catalog').onclick = loadCatalog;
 el('verify-claim-form').onsubmit = event => {
   event.preventDefault();
@@ -635,30 +687,56 @@ el('backup-form').onsubmit = event => {
   void act(async () => {
     text('backup-status', '');
     const password = el('backup-password').value;
-    if (password !== el('backup-confirm').value) throw new Error('The backup passwords do not match.');
     try {
       const result = await api('backup', { password });
-      downloadJson('FLOP-Console-wallet.flop-backup', result);
+      downloadJson('FLOP-Console-' + snapshot.live.wallet.address.slice(0, 8) + '.flop-backup', result);
       text('backup-status', 'Encrypted backup downloaded. Keep the password somewhere separate from the file.');
     } finally {
       el('backup-form').reset();
     }
   })();
 };
-el('export-form').onsubmit = event => {
+el('import-method').onchange = () => {
+  const phrase = el('import-method').value === 'phrase';
+  show('import-json', !phrase);
+  show('import-phrase-choice', phrase);
+  el('import-file').required = !phrase;
+  el('import-source-password').required = !phrase;
+  el('import-phrase').required = phrase;
+  el('import-phrase').value = '';
+  el('import-source-password').value = '';
+  el('import-file').value = '';
+};
+el('import-form').onsubmit = event => {
   event.preventDefault();
   void act(async () => {
-    const password = el('export-password').value;
+    const address = el('import-address').value.trim();
+    const password = el('import-password').value;
     try {
-      if (password !== el('export-confirm').value) throw new Error('The keystore passwords do not match.');
-      const result = await api('export-wallet', { password });
-      downloadJson('FLOP-Console-testnet-keystore.json', result);
-      text('backup-status', 'Encrypted private-key keystore downloaded.');
+      if (el('import-method').value === 'phrase') {
+        await api('import-wallet', { address, password, phrase: el('import-phrase').value });
+      } else {
+        const file = el('import-file').files[0];
+        if (!file || file.size > 64 * 1024) throw new Error('Choose a SubWallet JSON file up to 64 KB.');
+        await api('import-wallet', { address, password, file: await file.text(), sourcePassword: el('import-source-password').value });
+      }
+      el('import-address').value = '';
     } finally {
-      el('export-form').reset();
+      for (const id of ['import-password', 'import-phrase', 'import-source-password', 'import-file']) el(id).value = '';
     }
   })();
 };
+el('unlock-form').onsubmit = event => {
+  event.preventDefault();
+  void act(async () => {
+    try {
+      await api('unlock-wallet', { password: el('unlock-password').value });
+    } finally {
+      el('unlock-form').reset();
+    }
+  })();
+};
+el('lock-wallet').onclick = act(() => api('lock-wallet', {}));
 function clearRestorePreview() {
   reviewedBackup = undefined;
   show('restore-preview', false);
@@ -747,7 +825,7 @@ el('manual-inference-form').onsubmit = event => {
   })();
 };
 el('burner').onclick = act(() => {
-  const accepted = confirm('Use a separate testnet wallet generated on this laptop? Claims go to that wallet. Its local private key stays on the laptop so future faucet requests can be signed automatically.');
+  const accepted = confirm('Create and select a new Testnet burner on this laptop?');
   if (accepted) return api('burner', {});
 });
 el('wallet').onclick = act(async () => {

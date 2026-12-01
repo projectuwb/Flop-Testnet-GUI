@@ -47,6 +47,9 @@ export function burnerAddress(privateKey) {
 
 export function signClaim(privateKey, message) {
   const bytes = Buffer.from(message);
+  if (typeof privateKey.sign === 'function') {
+    return '0x' + Buffer.from(privateKey.sign(bytes)).toString('hex');
+  }
   return '0x' + sign(null, bytes, privateKey).toString('hex');
 }
 

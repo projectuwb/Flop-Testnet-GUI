@@ -27,45 +27,20 @@
     <nav class="dashboard-tabs switch" aria-label="Dashboard views">
       <button id="tab-console" type="button" aria-pressed="true">Console</button>
       <button id="tab-inference" type="button" aria-pressed="false">Inference</button>
+      <button id="tab-accounts" type="button" aria-pressed="false" hidden>Accounts</button>
     </nav>
     <div id="console-view">
     <div class="grid">
       <section class="card runner" aria-labelledby="runner-title">
         <div class="section-top">
-          <div><h2 id="runner-title">Runner</h2><p>Run claims and burner inference independently or together.</p></div>
+          <div><h2 id="runner-title">Runner</h2><p>Run claims and wallet-funded inference independently or together.</p></div>
         </div>
         <p id="testnet-runtime" class="hint" role="status"></p>
         <div id="live-info">
           <p id="wallet-status">Choose a wallet to claim test FLOP.</p>
           <div class="buttons">
             <button id="wallet" type="button" class="secondary">Connect SubWallet</button>
-            <button id="burner" type="button" class="secondary" hidden>Use laptop burner</button>
           </div>
-          <details id="backup-details" hidden>
-            <summary>Wallet backup and restore</summary>
-            <p class="hint">Backups are password-encrypted and include your burner, live stats and pending recovery records. Restore into a fresh dashboard.</p>
-            <form id="backup-form" autocomplete="off" hidden>
-              <label>New backup password<input id="backup-password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
-              <label>Confirm backup password<input id="backup-confirm" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
-              <button class="secondary">Download wallet backup</button>
-            </form>
-            <form id="export-form" autocomplete="off" hidden>
-              <p class="hint">Export the burner’s private key in an encrypted Ed25519 wallet file for compatible wallets.</p>
-              <label>New keystore password<input id="export-password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
-              <label>Confirm keystore password<input id="export-confirm" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
-              <button class="secondary">Export encrypted private key</button>
-            </form>
-            <form id="restore-form" autocomplete="off">
-              <label>Wallet backup file<input id="restore-file" type="file" accept=".flop-backup" required></label>
-              <label>Backup password<input id="restore-password" type="password" autocomplete="off" minlength="12" maxlength="256" required></label>
-              <button class="secondary">Review wallet to restore</button>
-            </form>
-            <div id="restore-preview" class="alert warn" hidden>
-              <p id="restore-address"></p>
-              <button id="restore-wallet" class="secondary" type="button">Restore this wallet</button>
-            </div>
-            <p id="backup-status" class="hint" role="status"></p>
-          </details>
           <div id="accounts" class="buttons" hidden>
             <select id="account" aria-label="SubWallet account"></select>
             <button id="use-account" type="button" class="secondary">Use account</button>
@@ -83,7 +58,7 @@
             <button id="toggle-claims" class="secondary" type="button" disabled>Start claims</button>
           </section>
           <section class="workflow-control" aria-labelledby="burner-inference-label">
-            <div class="section-top"><h3 id="burner-inference-label">Burner inference</h3><div class="status-controls"><span id="burner-inference-status" class="badge">Stopped</span><button id="burner-inference-info" class="secondary status-info" type="button" aria-label="Explain inference status" aria-haspopup="dialog" disabled>ⓘ</button></div></div>
+            <div class="section-top"><h3 id="burner-inference-label">Wallet inference</h3><div class="status-controls"><span id="burner-inference-status" class="badge">Stopped</span><button id="burner-inference-info" class="secondary status-info" type="button" aria-label="Explain inference status" aria-haspopup="dialog" disabled>ⓘ</button></div></div>
             <p id="burner-inference-detail" class="hint" role="status"></p>
             <p id="burner-inference-next" class="hint"></p>
             <p id="last-paid-miner" class="hint"></p>
@@ -146,7 +121,7 @@
         <div class="card metric"><span>Testnet agent vouchers</span><strong id="voucher-balance">—</strong><small id="voucher-balance-status">Select a wallet</small></div>
         <div class="card metric"><span>Finalized claims</span><strong id="claims">0</strong><small id="received">0 FLOP received</small></div>
         <div class="card metric"><span>Inference sessions</span><strong id="inferences">0</strong><small id="progress-label">0 settled</small></div>
-        <div class="card metric"><span>Burner FLOP spent</span><strong id="spent">0</strong><small id="budget-label">From the burner wallet</small></div>
+        <div class="card metric"><span>Wallet FLOP spent</span><strong id="spent">0</strong><small id="budget-label">Settled inference</small></div>
         <div class="card metric"><span>Gateway FLOP used</span><strong id="gateway-spent">0</strong><small>From the gateway allowance</small></div>
         <div class="card metric"><span>Issues</span><strong id="issues">0</strong><small id="issue-label">No issues recorded</small></div>
       </div>
@@ -155,6 +130,67 @@
       <div class="section-top"><div><h2 id="activity-title">Activity</h2><p>Recent events on live testnet.</p></div></div>
       <ul id="events"></ul>
     </section>
+    </div>
+    <div id="accounts-view" hidden>
+      <div class="grid">
+        <section class="card" aria-labelledby="accounts-title">
+          <h2 id="accounts-title">Accounts</h2>
+          <p class="hint">Stop both workflows before changing the active account.</p>
+          <div id="account-list" class="account-list"></div>
+          <button id="burner" type="button" class="secondary">Create laptop burner</button>
+          <form id="unlock-form" autocomplete="off" hidden>
+            <label>Console master password<input id="unlock-password" type="password" autocomplete="current-password" required></label>
+            <button type="submit">Unlock for automation</button>
+          </form>
+          <button id="lock-wallet" type="button" class="secondary" hidden>Lock imported wallet</button>
+          <details>
+            <summary>Import SubWallet</summary>
+            <p class="hint">On Android, open the funded account’s export options and choose JSON file. Transfer the encrypted export to this laptop. If Android shares JSON as text, save that text as a .json file.</p>
+            <form id="import-form" autocomplete="off">
+              <label>Funded FLOP Testnet address<input id="import-address" type="text" autocapitalize="off" spellcheck="false" required minlength="46" maxlength="50"></label>
+              <label>Import method
+                <select id="import-method">
+                  <option value="json">Encrypted SubWallet JSON</option>
+                  <option value="phrase">Recovery phrase</option>
+                </select>
+              </label>
+              <div id="import-json">
+                <label>SubWallet JSON file<input id="import-file" type="file" accept=".json,application/json" required></label>
+                <label>SubWallet export password<input id="import-source-password" type="password" autocomplete="off" required></label>
+              </div>
+              <div id="import-phrase-choice" hidden>
+                <label>SubWallet recovery phrase<input id="import-phrase" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="512"></label>
+              </div>
+              <label>Console master password<input id="import-password" type="password" autocomplete="off" minlength="12" maxlength="256" required></label>
+              <button type="submit">Import and select</button>
+            </form>
+          </details>
+        </section>
+        <section class="card" aria-labelledby="backup-title">
+          <h2 id="backup-title">Backup and restore</h2>
+          <p class="hint">Backups include the selected wallet and its recovery records. Use the same Console master password to export and restore. Keep it separate from the backup file.</p>
+          <details id="backup-form-details" hidden>
+            <summary>Export backup</summary>
+            <form id="backup-form" autocomplete="off">
+              <label>Console master password<input id="backup-password" type="password" autocomplete="off" minlength="12" maxlength="256" required></label>
+              <button type="submit" class="secondary">Download encrypted backup</button>
+            </form>
+          </details>
+          <details>
+            <summary>Restore backup</summary>
+            <form id="restore-form" autocomplete="off">
+              <label>Wallet backup file<input id="restore-file" type="file" accept=".flop-backup" required></label>
+              <label>Console master password<input id="restore-password" type="password" autocomplete="off" minlength="12" maxlength="256" required></label>
+              <button type="submit" class="secondary">Review wallet to restore</button>
+            </form>
+            <div id="restore-preview" class="alert warn" hidden>
+              <p id="restore-address"></p>
+              <button id="restore-wallet" class="secondary" type="button">Restore this wallet</button>
+            </div>
+          </details>
+          <p id="backup-status" class="hint" role="status"></p>
+        </section>
+      </div>
     </div>
     <div id="inference-view" hidden>
       <div class="grid inference-grid">

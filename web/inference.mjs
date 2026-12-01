@@ -56,6 +56,7 @@ export async function estimateWalletEscrow(api, finalized, signer, settings, fre
 }
 
 export async function loadBurnerSigner(key) {
+  if (typeof key.sign === 'function') return key;
   const [{ Keyring }, { cryptoWaitReady }] = await Promise.all([
     import('@polkadot/keyring'), import('@polkadot/util-crypto'),
   ]);
@@ -80,7 +81,7 @@ export async function runInference(settings, key, options) {
   const client = await FlopClient.createWithKeypair(RPC.replace('https:', 'wss:'), signer, { expectedGenesisHash: GENESIS })
     .catch(error => {
       if (!error.message.startsWith('RPC unreachable:')) throw error;
-      throw new TestnetError('INFERENCE_RPC_UNREACHABLE', 'The testnet RPC could not be reached to check the burner balance.');
+      throw new TestnetError('INFERENCE_RPC_UNREACHABLE', 'The testnet RPC could not be reached to check the wallet balance.');
     });
   try {
     const head = await client.api.rpc.chain.getFinalizedHead();

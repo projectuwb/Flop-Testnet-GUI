@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, generateKeyPairSync, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { inferenceSettings, probeMiner, runInference } from './inference.mjs';
 import { createGateway, gatewayCredential } from './gateway.mjs';
@@ -10,6 +10,7 @@ import { readMinerSettlement } from './miner-settlement.mjs';
 import { flopMicros, flopRaw, MICROS_PER_FLOP } from './inference-budget.mjs';
 import { createBalanceReader } from './wallet-balance.mjs';
 import { decryptBackup, encryptBackup } from './wallet-backup.mjs';
+import { importWallet, unlockWallet, walletId } from './local-wallet.mjs';
 import {
   accountBytes, burnerAddress, challenge, preflight, signClaim, submitClaim,
   TestnetError, temporaryTestnetError, validateMobileSignature,
@@ -21,6 +22,7 @@ const RETRY_ENROLLMENT = 300_000;
 const FINALITY_CHECK_LIMIT = 10;
 const SETTLEMENT_CHECK_INTERVAL = 300_000;
 const emptyStats = () => ({ claims: 0, received: 0, inferences: 0, spent: 0, gatewaySpent: 0, issues: 0 });
+const emptyProfile = (wallet, claims = {}) => ({ total: emptyStats(), events: [], claims, wallet });
 const TESTNET_STEPS = {
   wallet: 'Wallet', rpc: 'Testnet RPC', faucet: 'Faucet', claim: 'Submit claim',
   finality: 'Claim confirmation', inference: 'Inference', receipt: 'Inference settlement',
@@ -38,17 +40,18 @@ export class Automation {
     this.directory = directory;
     this.file = join(directory, 'dashboard.json');
     this.keyFile = join(directory, 'testnet-burner.pem');
-    this.gatewayFile = join(directory, 'testnet-gateway.json');
     this.gateway = gateway;
     this.upstream = upstream;
     this.miners = miners;
     this.balanceRevision = 0;
     this.db = existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : {
-      live: { total: emptyStats(), events: [], claims: {} },
+      live: emptyProfile(),
     };
     this.db.live.total = { ...emptyStats(), ...this.db.live.total };
     this.runs = { live: emptyRun(), inference: emptyRun() };
     this.stats = emptyStats();
+    this.db.accounts ??= {};
+    this.db.keys ??= {};
   }
 
   get running() {
@@ -61,9 +64,9 @@ export class Automation {
     run.steps[id] = { state, detail, code };
   }
 
-  save() {
+  save(db = this.db) {
     const temp = this.file + '.tmp';
-    const json = JSON.stringify(this.db, (_, value) => typeof value === 'bigint' ? value.toString() : value);
+    const json = JSON.stringify(db, (_, value) => typeof value === 'bigint' ? value.toString() : value);
     writeFileSync(temp, json, { mode: 0o600, flush: true });
     renameSync(temp, this.file);
   }
@@ -85,6 +88,138 @@ export class Automation {
     return this.db.live.wallet?.address ?? '';
   }
 
+  get canSignLocally() {
+    return this.db.live.wallet?.kind === 'laptop' ||
+      (this.db.live.wallet?.kind === 'imported' && !!this.localSigner && walletId(this.localSigner.address) === walletId(this.address));
+  }
+
+  get gatewayFile() {
+    return join(this.directory, this.db.live.wallet?.kind === 'imported'
+      ? 'testnet-gateway-' + walletId(this.address) + '.json' : 'testnet-gateway.json');
+  }
+
+  listAccounts() {
+    const list = Object.values(this.db.accounts).map(profile => profile.wallet);
+    if (this.address) list.unshift(this.db.live.wallet);
+    if (this.hasBurner() && !list.some(wallet => wallet.kind === 'laptop')) {
+      const address = burnerAddress(this.readBurner());
+      if (!list.some(wallet => walletId(wallet.address) === walletId(address))) list.push({ address, kind: 'laptop' });
+    }
+    return list;
+  }
+
+  switchAccount(wallet, { signer, changes, restored } = {}) {
+    const id = walletId(wallet.address);
+    const previousId = this.address && walletId(this.address);
+    const accounts = { ...this.db.accounts };
+    let live = { ...this.db.live, wallet };
+    if (previousId !== id) {
+      if (previousId) accounts[previousId] = this.db.live;
+      live = { ...(restored ?? accounts[id] ?? emptyProfile(wallet)), wallet };
+      delete accounts[id];
+      // Older dashboards stored recovery for every wallet under the active profile.
+      const claims = { ...live.claims };
+      for (const [accountId, profile] of Object.entries(accounts)) {
+        if (!profile.claims[id]) continue;
+        claims[id] ??= profile.claims[id];
+        const remaining = { ...profile.claims };
+        delete remaining[id];
+        accounts[accountId] = { ...profile, claims: remaining };
+      }
+      live.claims = claims;
+    }
+    const next = { ...this.db, ...changes, live, accounts };
+    this.save(next);
+    this.db = next;
+    if (previousId !== id) {
+      this.runs = { live: emptyRun(), inference: emptyRun() };
+      this.stats = emptyStats();
+      this.balanceRevision++;
+    }
+    if (previousId !== id || signer) {
+      this.localSigner?.lock();
+      this.localSigner = signer;
+    }
+  }
+
+  selectAccount(address) {
+    if (this.running) throw new Error('Stop both workflows and wait for current requests before switching accounts.');
+    const account = this.listAccounts().find(wallet => walletId(wallet.address) === walletId(address));
+    if (!account) throw new Error('Choose a saved wallet.');
+    this.switchAccount(account);
+  }
+
+  async checkMaster(password) {
+    if (this.db.master) {
+      await decryptBackup(JSON.stringify(this.db.master), password).catch(() => {
+        throw new Error('Enter the Console master password already used for your wallets and backups.');
+      });
+      return this.db.master;
+    }
+    return encryptBackup({ master: true }, password);
+  }
+
+  async manageKey(task) {
+    if (this.running) throw new Error('Stop both workflows and wait for current requests before managing wallet keys.');
+    const run = this.runs.live;
+    run.configuring = true;
+    try {
+      return await task();
+    } finally {
+      run.configuring = false;
+    }
+  }
+
+  async importLocalAccount(body) {
+    return this.manageKey(async () => {
+      this.assertPrivateDirectory();
+      const id = walletId(body.address);
+      if (this.listAccounts().some(wallet => walletId(wallet.address) === id && wallet.kind !== 'mobile')) {
+        throw new Error('This signing wallet is already saved. Select it in Accounts.');
+      }
+      const master = await this.checkMaster(body.password);
+      const pair = await importWallet(body);
+      try {
+        const keys = { ...this.db.keys, [id]: pair.toJson(body.password) };
+        this.switchAccount({ address: pair.address, kind: 'imported' }, { signer: pair, changes: { keys, master } });
+        return { address: pair.address };
+      } catch (error) {
+        pair.lock();
+        throw error;
+      }
+    });
+  }
+
+  async unlockLocalAccount(password) {
+    return this.manageKey(async () => {
+      if (this.db.live.wallet?.kind !== 'imported') throw new Error('Select an imported wallet first.');
+      const id = walletId(this.address);
+      const pair = await unlockWallet(this.db.keys[id], password);
+      if (walletId(pair.address) !== id) {
+        pair.lock();
+        throw new Error('The saved key does not match the selected wallet.');
+      }
+      this.localSigner?.lock();
+      this.localSigner = pair;
+    });
+  }
+
+  lockLocalAccount() {
+    if (this.running) throw new Error('Stop both workflows before locking the wallet.');
+    this.localSigner?.lock();
+    this.localSigner = undefined;
+  }
+
+  signingKey(address = this.address) {
+    if (!this.canSignLocally || walletId(address) !== walletId(this.address)) {
+      throw new Error('Unlock the matching wallet in Accounts on the laptop.');
+    }
+    if (this.localSigner) return this.localSigner;
+    const key = this.readBurner();
+    if (walletId(burnerAddress(key)) !== walletId(address)) throw new Error('The laptop burner key does not match the selected wallet.');
+    return key;
+  }
+
   get claim() {
     if (!this.address) return null;
     // Use the account ID for persistence so alternate SS58 prefixes cannot
@@ -98,9 +233,10 @@ export class Automation {
       throw new Error('Stop the testnet runner before changing the wallet.');
     }
     accountBytes(address);
-    this.db.live.wallet = { address, kind: 'mobile' };
-    this.runs.live.issue = null;
-    this.save();
+    if (this.listAccounts().some(wallet => wallet.kind !== 'mobile' && walletId(wallet.address) === walletId(address))) {
+      throw new Error('Select this saved signing account in Accounts on the laptop.');
+    }
+    this.switchAccount({ address, kind: 'mobile' });
   }
 
   createBurner() {
@@ -114,9 +250,7 @@ export class Automation {
         flag: 'wx', mode: 0o600, flush: true,
       });
     }
-    this.db.live.wallet = { address: burnerAddress(this.readBurner()), kind: 'laptop' };
-    this.runs.live.issue = null;
-    this.save();
+    this.switchAccount({ address: burnerAddress(this.readBurner()), kind: 'laptop' });
   }
 
   assertPrivateDirectory() {
@@ -183,7 +317,7 @@ export class Automation {
     if (this.running) {
       throw new Error('Stop the testnet runner before changing the key.');
     }
-    if (this.db.live.wallet?.kind !== 'laptop') throw new Error('Select the laptop burner first.');
+    if (!this.canSignLocally) throw new Error('Select and unlock a signing wallet in Accounts.');
     const config = gatewayCredential(body.key, body.model);
     const pending = this.claim?.gatewayRequest;
     if (pending && (pending.model !== config.model || pending.credentialId !== credentialId(config.key))) {
@@ -211,18 +345,38 @@ export class Automation {
   }
 
   async backupWallet(password) {
-    if (this.running) throw new Error('Stop live automation before backing up the wallet.');
-    const privateKey = this.readBurner().toString('utf8');
-    return encryptBackup({ privateKey, live: this.db.live }, password);
+    return this.manageKey(async () => {
+      const master = await this.checkMaster(password);
+      const { wallet } = this.db.live;
+      if (wallet?.kind !== 'laptop' && wallet?.kind !== 'imported') throw new Error('Select a local wallet to back up.');
+      const id = walletId(wallet.address);
+      const live = { ...this.db.live, claims: this.db.live.claims[id] ? { [id]: this.db.live.claims[id] } : {} };
+      const key = wallet.kind === 'imported' ? { keystore: this.db.keys[id] }
+        : { privateKey: this.signingKey().toString('utf8') };
+      const backup = await encryptBackup({ ...key, live, gateway: this.readGateway() }, password);
+      const next = { ...this.db, master };
+      this.save(next);
+      this.db = next;
+      return backup;
+    });
   }
 
   async restoreWallet(file, password, confirmedAddress) {
+    return this.manageKey(() => this.restoreLocalBackup(file, password, confirmedAddress));
+  }
+
+  async restoreLocalBackup(file, password, confirmedAddress) {
     const payload = await decryptBackup(file, password);
-    let key, address;
+    let key, address, pair, gateway;
     try {
-      key = createPrivateKey(payload.privateKey);
-      if (key.asymmetricKeyType !== 'ed25519') throw new Error('Invalid burner key');
-      address = burnerAddress(payload.privateKey);
+      if (payload.keystore) {
+        pair = await unlockWallet(payload.keystore, password);
+        address = pair.address;
+      } else {
+        key = createPrivateKey(payload.privateKey);
+        if (key.asymmetricKeyType !== 'ed25519') throw new Error('Invalid burner key');
+        address = burnerAddress(payload.privateKey);
+      }
       const { live } = payload;
       const stats = live.total;
       if (!Object.keys(emptyStats()).filter(name => name !== 'gatewaySpent').every(name => Number.isFinite(stats[name]) && stats[name] >= 0) ||
@@ -231,28 +385,33 @@ export class Automation {
         throw new Error('Invalid recovery records');
       }
       if (live.inference) live.inference = inferenceSettings(live.inference);
+      if (payload.gateway) gateway = gatewayCredential(payload.gateway.key, payload.gateway.model);
     } catch {
-      throw new Error('The backup does not contain a valid laptop burner and recovery records.');
+      throw new Error('The backup does not contain a valid local wallet and recovery records.');
+    } finally {
+      pair?.lock();
     }
     if (confirmedAddress === undefined) return { address };
     if (confirmedAddress !== address) throw new Error('Review the address before restoring this wallet.');
-    if (this.running) throw new Error('Stop live automation before restoring a wallet.');
-    const current = this.db.live;
-    if (current.wallet || current.events.length || Object.keys(current.claims).length ||
-        (this.hasBurner() && burnerAddress(this.readBurner()) !== address)) {
-      throw new Error('This dashboard already has a live wallet or history. Restore on a fresh dashboard.');
-    }
     this.assertPrivateDirectory();
-    if (!this.hasBurner()) {
+    const master = await this.checkMaster(password);
+    const id = walletId(address);
+    if (this.listAccounts().some(wallet => walletId(wallet.address) === id) || (!pair && this.hasBurner())) {
+      throw new Error('This dashboard already has a live wallet with this address or a laptop burner. Restore the file in a fresh dashboard to preserve existing recovery data.');
+    }
+    if (!pair) {
       writeFileSync(this.keyFile, key.export({ type: 'pkcs8', format: 'pem' }), { flag: 'wx', mode: 0o600, flush: true });
     }
-    this.db.live = { ...payload.live, total: { ...emptyStats(), ...payload.live.total }, wallet: { address, kind: 'laptop' } };
+    const wallet = { address, kind: pair ? 'imported' : 'laptop' };
+    const restored = { ...payload.live, total: { ...emptyStats(), ...payload.live.total }, wallet };
+    const keys = pair ? { ...this.db.keys, [id]: payload.keystore } : this.db.keys;
     try {
-      this.save();
+      this.switchAccount(wallet, { changes: { keys, master }, restored });
     } catch (error) {
-      this.db.live = current;
+      if (!pair) rmSync(this.keyFile, { force: true });
       throw error;
     }
+    if (gateway) this.saveGateway(gateway);
     return { address };
   }
 
@@ -422,7 +581,7 @@ export class Automation {
       inferenceRun: publicRun(inferenceRun),
       options: options && { cap: options.cap, cost: options.cost, budget: options.budget, route: options.route, manual: options.manual,
         drain: options.drain, selection: options.selection, useWalletBalance: options.useWalletBalance },
-      total, events, wallet,
+      total, events, wallet, canSignLocally: this.canSignLocally,
       latestInference: lastInference && lastInference.address === wallet?.address ? lastInference : null,
       lastFaucetCheck, lastClaimCheck,
       gatewayModel: this.db.live.gatewayModel?.address === this.address && existsSync(this.gatewayFile) ? this.db.live.gatewayModel.model : null,
@@ -452,6 +611,7 @@ export class Automation {
   startWorkflows(target, options = {}) {
     if (!['claims', 'inference', 'both'].includes(target)) throw new Error('Choose claims, inference, or both.');
     if (!this.address) throw new Error('Connect a SubWallet account or select the laptop burner first.');
+    if (this.db.live.wallet.kind === 'imported' && !this.canSignLocally) throw new Error('Unlock the imported wallet in Accounts on the laptop.');
     const claimRun = this.runs.live;
     const inferenceRun = this.runs.inference;
     if (claimRun.configuring) throw new Error('Wait for wallet configuration to finish.');
@@ -466,7 +626,7 @@ export class Automation {
       Object.assign(claimRun, emptyRun(), { active: true, status: 'Starting', started: Date.now(),
         pendingChecks: 0, faucetFailures: 0, issue: null, issueCode: null, lastFaucetCheck: null, lastClaimCheck: null,
         checks: 0, lastCheckStarted: null, lastCheckFinished: null });
-      this.report('wallet', 'done', this.db.live.wallet.kind === 'laptop' ? 'Laptop burner selected' : 'SubWallet selected');
+      this.report('wallet', 'done', this.db.live.wallet.kind === 'laptop' ? 'Laptop burner selected' : 'SubWallet account selected');
       this.record('live', 'info', 'Claim monitoring started.');
       this.schedule('live', 0);
     }
@@ -476,7 +636,7 @@ export class Automation {
         sessions: 0, gatewayChecks: 0, minerRefunds: 0, reservedMicros: 0, issue: null, issueCode: null, inferenceStartedAt: null,
         checks: 0, lastCheckStarted: null, lastCheckFinished: null, options: settings });
       this.record('live', 'info', settings.resume ? 'Checking saved gateway receipt.' : settings.manual
-        ? 'Manual inference requested.' : 'Burner inference automation started.');
+        ? 'Manual inference requested.' : 'Wallet inference automation started.');
       this.schedule('inference', 0);
     } else if (startClaim && inferenceRun.active && inferenceRun.status === 'Waiting for funds') {
       this.schedule('inference', 0);
@@ -492,7 +652,7 @@ export class Automation {
     const useWalletBalance = route === 'direct' && drain && options.useWalletBalance === true;
     const selection = this.db.live.minerSelection ?? 'auto';
     if (!['gateway', 'direct'].includes(route)) throw new Error('Choose a supported inference route.');
-    if (this.db.live.wallet.kind !== 'laptop') throw new Error('Select the laptop burner before starting inference.');
+    if (!this.canSignLocally) throw new Error('Select and unlock a signing wallet in Accounts before starting inference.');
     if (route === 'direct' && selection === 'pinned' && !this.db.live.inference) {
       throw new Error('Set up a direct miner in Inference before starting burner-funded inference.');
     }
@@ -729,9 +889,9 @@ export class Automation {
       }
     }
     if (insufficient) {
-      if (run.options.manual) throw new TestnetError('INFERENCE_FUNDS_LOW', 'The finalized burner balance cannot cover the next available session and fees.');
+      if (run.options.manual) throw new TestnetError('INFERENCE_FUNDS_LOW', 'The finalized wallet balance cannot cover the next available session and fees.');
       if (!entries.length) {
-        run.issue = 'The finalized burner balance cannot cover the lowest available miner minimum and fees.';
+        run.issue = 'The finalized wallet balance cannot cover the lowest available miner minimum and fees.';
         this.traceInference(run, 'Waiting for funds', run.issue);
         this.report('inference', 'waiting', run.issue);
       }
@@ -765,7 +925,7 @@ export class Automation {
     try {
       result = await this.upstream.readMinerSettlement(pending.intent, {
         active: () => run.active,
-        readKey: () => this.readBurner(),
+        readKey: () => this.signingKey(pending.intent.agent ?? this.address),
         recovery: pending.recovery,
         nextBlock: pending.nextBlock,
         saveRecovery: recovery => {
@@ -888,12 +1048,8 @@ export class Automation {
       this.save();
     }
     const request = claim.request;
-    if (!request.signature && this.db.live.wallet.kind === 'laptop') {
-      const key = this.readBurner();
-      if (!accountBytes(burnerAddress(key)).equals(accountBytes(request.address))) {
-        throw new Error('The laptop burner and pending request belong to different accounts.');
-      }
-      request.signature = signClaim(key, challenge(request.address, request.nonce));
+    if (!request.signature && this.canSignLocally) {
+      request.signature = signClaim(this.signingKey(request.address), challenge(request.address, request.nonce));
       this.save();
     }
     if (!request.signature) {
@@ -1011,12 +1167,11 @@ export class Automation {
     const { prompt } = run.options;
     const minerLabel = miner.label ?? new URL(miner.endpoint).hostname;
     run.status = 'Verifying miner and running inference';
-    this.traceInference(run, 'Checking readiness', `Checking ${minerLabel} and the finalized burner balance.`, {
+    this.traceInference(run, 'Checking readiness', `Checking ${minerLabel} and the finalized wallet balance.`, {
       model: miner.model, miner: miner.miner, minerLabel, cost, channel: null, tx: undefined, spent: undefined, output: null, code: null,
     });
     this.report('inference', 'working', `Checking ${minerLabel} and the on-chain testnet balance.`);
-    const key = this.readBurner();
-    if (burnerAddress(key) !== this.address) throw new Error('The selected burner does not match the local key.');
+    const key = this.signingKey();
     const result = await this.upstream.runInference(miner, key, {
       cost, prompt, index: run.sessions, useWalletBalance: run.options.useWalletBalance,
       waitForFunds: run.options.selection === 'auto' || !run.options.manual,
@@ -1043,7 +1198,7 @@ export class Automation {
       },
     });
     if (result?.needsFunds) {
-      const message = 'The finalized burner balance cannot cover the next session and fees.' +
+      const message = 'The finalized wallet balance cannot cover the next session and fees.' +
         (this.runs.live.active ? ' Waiting for funds.' : ' Add test FLOP before starting again.');
       run.issue = message;
       this.traceInference(run, 'Waiting for funds', message);
@@ -1076,7 +1231,7 @@ export class Automation {
     }
     this.balanceRevision++;
     this.report('receipt', 'done', 'Wallet-funded inference settled.');
-    this.traceInference(run, 'Settled', 'Testnet confirmed the burner-funded inference settlement.', {
+    this.traceInference(run, 'Settled', 'Testnet confirmed the wallet-funded inference settlement.', {
       code: null, spent: result.spent, tx: result.tx,
       ...(typeof result.output === 'string' ? { output: result.output.slice(0, 8192) } : {}),
     }, false);
@@ -1103,7 +1258,7 @@ export class Automation {
       if (!claim.grantConfirmedAt && !(claim.grantRemaining > 0)) {
         throw new TestnetError('GATEWAY_GRANT_REQUIRED', 'Verify a finalized faucet claim in Console or save an existing testnet gateway key.');
       }
-      credential = await this.gateway.enroll(this.address, this.readBurner(), () => run.active);
+      credential = await this.gateway.enroll(this.address, this.signingKey(), () => run.active);
       if (!credential) {
         this.traceInference(run, 'Stopped', 'Runner stopped before requesting inference.');
         return;

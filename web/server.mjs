@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import QRCode from 'qrcode';
 import { Automation } from './automation.mjs';
 import { BACKUP_MAX_BYTES } from './wallet-backup.mjs';
+import { WALLET_INPUT_LIMIT, walletId } from './local-wallet.mjs';
 import { WindowsAwake } from './windows-awake.mjs';
 import { WalletBalance } from './wallet-balance.mjs';
 import { createVoucherReader, formatVoucherBalance } from './voucher-balance.mjs';
@@ -77,6 +78,7 @@ export function createDashboard({
   const desktop = random();
   const local = `http://127.0.0.1:${port}`;
   const sessions = new Map();
+  const accountBalances = new Map();
   const startedAt = Date.now();
   let pair, configuring = false;
   let previousPower = awake.status, heartbeatAt = startedAt, lastGap, powerChangedAt;
@@ -178,12 +180,21 @@ export function createDashboard({
       return response(res, 401, { error: 'Open the dashboard from the laptop launcher or use a phone pairing link.' });
     }
     if (path === '/api/state' && req.method === 'GET') {
+      const balance = walletBalance.view(automation.address, automation.balanceRevision);
+      const accounts = admin && new URL(req.url, local).searchParams.has('accounts') ? automation.listAccounts().map(wallet => {
+        const id = walletId(wallet.address);
+        const selected = !!automation.address && walletId(automation.address) === id;
+        if (selected) return { ...wallet, selected, balance };
+        if (!accountBalances.has(id)) accountBalances.set(id, new WalletBalance(walletBalance.read));
+        return { ...wallet, selected, balance: accountBalances.get(id).view(wallet.address, automation.balanceRevision) };
+      }) : undefined;
       return response(res, 200, {
         desktop: admin, hasBurner: admin && automation.hasBurner(),
+        accounts,
         runtime: { node: process.versions.node, platform: process.platform },
         launcher: { startedAt, heartbeatAt, lastGap },
         testnetRuntime: testnetRuntime.state,
-        walletBalance: walletBalance.view(automation.address, automation.balanceRevision),
+        walletBalance: balance,
         voucherBalance: voucherBalance.view(automation.address, automation.balanceRevision),
         power: { supported: awake.supported, enabled: automation.keepAwake, status: awake.status, changedAt: powerChangedAt },
         live: automation.view('live'),
@@ -191,9 +202,14 @@ export function createDashboard({
     }
     if (req.method !== 'POST') return response(res, 404, { error: 'Unknown dashboard action.' });
 
+    const laptopWalletRoutes = ['/api/backup', '/api/restore-preview', '/api/restore', '/api/import-wallet',
+      '/api/select-wallet', '/api/unlock-wallet', '/api/lock-wallet', '/api/export-wallet'];
+    if (laptopWalletRoutes.includes(path) && !admin) return response(res, 403, { error: 'Manage signing wallets on the laptop.' });
+    if (path === '/api/import-wallet') {
+      return response(res, 200, await automation.importLocalAccount(await readJson(req, 2 * WALLET_INPUT_LIMIT + 8192)));
+    }
     if (['/api/backup', '/api/restore-preview', '/api/restore'].includes(path)) {
-      if (!admin) return response(res, 403, { error: 'Manage wallet backups on the laptop.' });
-      const { password, file, address } = await readJson(req, path === '/api/backup' ? 8192 : BACKUP_MAX_BYTES + 8192);
+      const { password, file, address } = await readJson(req, path === '/api/backup' ? 8192 : 2 * BACKUP_MAX_BYTES + 8192);
       if (path === '/api/backup') return response(res, 200, await automation.backupWallet(password));
       if (path === '/api/restore' && typeof address !== 'string') throw new Error('Confirm the backup wallet address first.');
       return response(res, 200, await automation.restoreWallet(file, password, path === '/api/restore' ? address : undefined));
@@ -219,8 +235,16 @@ export function createDashboard({
         updateWakeRequest();
         break;
       case '/api/export-wallet':
-        if (!admin) return response(res, 403, { error: 'Export the burner keystore from the laptop.' });
         return response(res, 200, await automation.exportKeystore(body.password));
+      case '/api/select-wallet':
+        automation.selectAccount(body.address);
+        break;
+      case '/api/unlock-wallet':
+        await automation.unlockLocalAccount(body.password);
+        break;
+      case '/api/lock-wallet':
+        automation.lockLocalAccount();
+        break;
       case '/api/gateway':
         if (!admin) return response(res, 403, { error: 'Manage the testnet gateway key from the laptop.' });
         await automation.configureGateway(body);

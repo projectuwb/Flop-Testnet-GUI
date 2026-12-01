@@ -112,7 +112,7 @@ async function recoverMiner(intent, method, options) {
     import('@flop-labs/sdk'), import('./inference.mjs'),
   ]);
   const signer = await loadBurnerSigner(options.readKey());
-  if (!matchesAccount(signer.address, intent.agent)) throw new Error('The burner does not match the saved inference channel.');
+  if (!matchesAccount(signer.address, intent.agent)) throw new Error('The selected wallet does not match the saved inference channel.');
   const client = await FlopClient.createWithKeypair(RPC.replace('https:', 'wss:'), signer, { expectedGenesisHash: GENESIS });
   try {
     const api = client.api;
