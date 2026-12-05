@@ -67,6 +67,7 @@ test('wallet balance avoids repeat reads, displays confirmed zero, and preserves
 test('the released SDK admits the current testnet runtime', async () => {
   const { SUPPORTED_SPEC_VERSIONS } = await import('@flop-labs/sdk');
   assert.ok(SUPPORTED_SPEC_VERSIONS.includes(1014042));
+  assert.ok(SUPPORTED_SPEC_VERSIONS.includes(1014047));
 });
 
 test('runtime monitor checks finalized metadata and caches the SDK compatibility decision for 24 hours', async () => {
