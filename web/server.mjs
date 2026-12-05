@@ -280,6 +280,10 @@ export function createDashboard({
       case '/api/inference-ceiling':
         automation.setInferenceCeiling(body.cost);
         break;
+      case '/api/inference-opening-policy':
+        if (!admin) return response(res, 403, { error: 'Configure the opening policy on the laptop.' });
+        automation.setOpeningPolicy(body);
+        break;
       case '/api/approve':
         await automation.approve(body);
         break;
@@ -289,7 +293,9 @@ export function createDashboard({
         if (body.target !== undefined && !['claims', 'inference', 'both'].includes(body.target)) throw new Error('Unknown workflow.');
         if (path.endsWith('/start')) {
           const { infer, cap, cost, budget } = body.options ?? {};
-          if (body.target) automation.startWorkflows(body.target, { route: 'direct', useWalletBalance: true, drain: true });
+          if (body.target) automation.startWorkflows(body.target, {
+            route: 'direct', useWalletBalance: true, drain: true, openingMode: body.openingMode,
+          });
           else automation.start('live', { infer, route: 'direct', cap, cost, budget });
         } else if (!body.target || body.target === 'both') automation.stop('live');
         else automation.stopWorkflow(body.target === 'claims' ? 'live' : 'inference');

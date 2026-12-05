@@ -41,6 +41,9 @@ p { color: var(--muted); line-height: 1.48; }
 .badge.warn { color: var(--accent); border-color: #57472e; background: #2e261e; }
 .badge.bad { color: #ffadac; border-color: #67394a; background: #341f2a; }
 #settings { max-width: 300px; margin-block: 19px 16px; }
+#opening-policy { display: grid; max-width: 380px; gap: 10px; margin-block: 15px; }
+#opening-policy .hint { margin-top: 0; }
+#opening-policy button { justify-self: start; }
 label { display: grid; gap: 7px; color: var(--muted); font-size: .83rem; font-weight: 650; }
 input, select { min-width: 0; width: 100%; background: #0d1420; border: 1px solid var(--edge); border-radius: 8px; color: #edf1fa; padding: 10px 11px; }
 .buttons { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
@@ -138,10 +141,12 @@ summary { cursor: pointer; color: var(--muted); font-size: .86rem; }
 .workflow-control button { margin-top: 10px; }
 .status-controls { display: flex; align-items: center; gap: 6px; }
 .workflow-control .status-info { margin: 0; padding: 0; width: 32px; height: 32px; border-radius: 50%; }
-#status-help { width: min(430px, calc(100% - 32px)); border: 1px solid var(--edge); border-radius: 14px; background: #131c2a; color: inherit; padding: 22px; }
-#status-help::backdrop { background: #080c14bb; }
+#status-help, #start-dialog { width: min(430px, calc(100% - 32px)); border: 1px solid var(--edge); border-radius: 14px; background: #131c2a; color: inherit; padding: 22px; }
+#status-help::backdrop, #start-dialog::backdrop { background: #080c14bb; }
 #status-help p { overflow-wrap: anywhere; margin-top: 10px; }
 #status-help form { margin-top: 16px; }
+#start-form { display: grid; gap: 12px; margin-top: 16px; }
+#start-form p { margin: 0; }
 @media (max-width: 510px) { .workflow-controls { grid-template-columns: 1fr; } }
 .inference-grid { margin-bottom: 18px; }
 #manual-inference-form { display: grid; gap: 12px; margin-top: 18px; }

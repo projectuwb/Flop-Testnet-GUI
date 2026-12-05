@@ -445,6 +445,19 @@ export class Automation {
     this.save();
   }
 
+  setOpeningPolicy({ signedOffersOnly, openingFeeCeiling }) {
+    const run = this.runs.inference;
+    if (run.active || run.busy) throw new Error('Stop inference before changing the opening policy.');
+    if (!this.address) throw new Error('Select a wallet before changing the opening policy.');
+    if (typeof signedOffersOnly !== 'boolean') throw new Error('Choose an opening mode.');
+    const micros = openingFeeCeiling === null ? null : flopMicros(openingFeeCeiling);
+    if (micros !== null && (!Number.isSafeInteger(micros) || micros < 0)) {
+      throw new Error('Enter a nonnegative opening-fee ceiling with up to six decimal places, or leave it blank.');
+    }
+    this.db.live.openingPolicy = { signedOffersOnly, openingFeeCeiling: micros === null ? null : micros / MICROS_PER_FLOP };
+    this.save();
+  }
+
   async checkFaucet() {
     const availability = await this.upstream.preflight(false);
     return availability.wait
@@ -580,7 +593,7 @@ export class Automation {
       claimRun: publicRun(claimRun),
       inferenceRun: publicRun(inferenceRun),
       options: options && { cap: options.cap, cost: options.cost, budget: options.budget, route: options.route, manual: options.manual,
-        drain: options.drain, selection: options.selection, useWalletBalance: options.useWalletBalance },
+        drain: options.drain, selection: options.selection, useWalletBalance: options.useWalletBalance, openingPolicy: options.openingPolicy },
       total, events, wallet, canSignLocally: this.canSignLocally,
       latestInference: lastInference && lastInference.address === wallet?.address ? lastInference : null,
       lastFaucetCheck, lastClaimCheck,
@@ -593,6 +606,7 @@ export class Automation {
       minerSelection: this.db.live.minerSelection ?? 'auto',
       minerDirectoryIssue: this.miners.issue ?? null,
       inferenceCeiling: this.db.live.inferenceCeiling ?? 0.1,
+      openingPolicy: this.db.live.openingPolicy ?? { signedOffersOnly: false, openingFeeCeiling: null },
       lastPaidMiner: claim?.lastPaidMiner ?? null,
       inferenceHold: claim?.inference?.intent.channelId ?? null,
       approval: mode === 'live' && claimRun.active && claimRun.status === 'Awaiting wallet' && request && !request.signature
@@ -634,7 +648,7 @@ export class Automation {
       if (!settings.resume && !settings.useWalletBalance) this.db.live.inferenceCeiling = settings.cost;
       Object.assign(inferenceRun, emptyRun(), { active: true, status: 'Starting', started: Date.now(),
         sessions: 0, gatewayChecks: 0, reservedMicros: 0, issue: null, issueCode: null, inferenceStartedAt: null,
-        checks: 0, lastCheckStarted: null, lastCheckFinished: null, options: settings });
+        checks: 0, lastCheckStarted: null, lastCheckFinished: null, quotes: [], options: settings });
       this.record('live', 'info', settings.resume ? 'Checking saved gateway receipt.' : settings.manual
         ? 'Manual inference requested.' : 'Wallet inference automation started.');
       this.schedule('inference', 0);
@@ -672,7 +686,13 @@ export class Automation {
         cap < 1 || cap > 100 || budgetMicros < costMicros || budget > 100)) {
       throw new Error('Use 1–100 sessions and a budget between the per-session cap and 100 test FLOP.');
     }
-    return { cap, cost, budget, costMicros, budgetMicros, route, manual, resume, drain, selection, useWalletBalance, prompt: options.prompt };
+    const openingPolicy = route === 'direct' ? { ...this.db.live.openingPolicy } : {};
+    if (route === 'direct' && options.openingMode !== undefined) {
+      if (!['prefer', 'signed'].includes(options.openingMode)) throw new Error('Choose an opening mode.');
+      openingPolicy.signedOffersOnly = options.openingMode === 'signed';
+    }
+    return { cap, cost, budget, costMicros, budgetMicros, route, manual, resume, drain, selection, useWalletBalance,
+      openingPolicy, prompt: options.prompt };
   }
 
   stop(mode) {
@@ -825,17 +845,52 @@ export class Automation {
       const miner = entry ?? settings;
       const offer = await this.infer(run, claim, miner, cost, 'offer');
       if (offer === true || !run.active) return;
+      if (run.options.openingPolicy.signedOffersOnly) {
+        if (offer === 'no offer') return this.waitForSignedOffer(run);
+        if (offer === 'fee limit') return this.waitForOpeningFee(run);
+        return this.waitForInferenceFunds(run);
+      }
       if (!run.options.useWalletBalance && entry?.minimum > run.options.cost) {
         throw new TestnetError('MINER_CAP_TOO_LOW', 'The selected miner’s force-open minimum exceeds the manual session ceiling.');
       }
-      if (await this.infer(run, claim, miner, cost) || !run.active) return;
+      const force = await this.infer(run, claim, miner, cost);
+      if (force === true || !run.active) return;
+      if (force === 'fee limit' || offer === 'fee limit') return this.waitForOpeningFee(run);
     }
+    this.waitForInferenceFunds(run);
+  }
+
+  waitForInferenceFunds(run) {
     if (!this.runs.live.active) {
       this.stopWorkflow('inference', 'Balance too low');
       return;
     }
     run.status = 'Waiting for funds';
     this.schedule('inference', RETRY_PENDING);
+  }
+
+  waitForSignedOffer(run, lastFailure) {
+    const detail = 'Waiting for a valid signed miner offer within the escrow budget.' +
+      (lastFailure ? ' Last miner check: ' + lastFailure : '');
+    this.waitForOpening(run, 'Waiting for a signed offer', 'MINER_NO_SIGNED_OFFER', detail);
+    return true;
+  }
+
+  waitForOpeningFee(run) {
+    const detail = 'The estimated opening fee exceeds your ' + run.options.openingPolicy.openingFeeCeiling +
+      ' test FLOP ceiling. Waiting for a lower quote.';
+    this.waitForOpening(run, 'Waiting for lower fees', 'INFERENCE_OPENING_FEE_LIMIT', detail);
+    return true;
+  }
+
+  waitForOpening(run, status, code, detail) {
+    run.status = status;
+    run.issue = detail;
+    run.issueCode = code;
+    this.traceInference(run, status, detail, { code });
+    this.report('inference', 'waiting', detail, code);
+    if (run.options.manual) this.stopWorkflow('inference', 'Needs attention');
+    else this.schedule('inference', RETRY_STATUS_MAX);
   }
 
   async tryMiners(run, claim) {
@@ -865,8 +920,10 @@ export class Automation {
     const next = unseen.length ? unseen[(run.offerCursor ?? 0) % unseen.length] : null;
     run.offerCursor = (run.offerCursor ?? 0) + 1;
     const attempts = [...candidates, ...(next ? [next] : [])].map(entry => ({ entry, via: 'offer' }));
-    attempts.push(...candidates.map(entry => ({ entry, via: 'force' })));
-    let insufficient = !entries.length && ranked().length > 0;
+    const signedOnly = run.options.openingPolicy.signedOffersOnly;
+    if (!signedOnly) attempts.push(...candidates.map(entry => ({ entry, via: 'force' })));
+    let insufficient = !signedOnly && !entries.length && ranked().length > 0;
+    let feeLimited = false;
     let lastFailure;
     const failedMiners = new Set();
     for (const { entry, via } of attempts) {
@@ -881,6 +938,7 @@ export class Automation {
         const result = await this.infer(run, claim, entry, cost, via);
         if (result === true) return true;
         if (result === false) insufficient = true;
+        if (result === 'fee limit') feeLimited = true;
       } catch (error) {
         const minerFailure = /^MINER_(UNREACHABLE|UNCALIBRATED|MODEL_UNVERIFIED|OPEN_REJECTED|HTTP_\d+)$/.test(error.code ?? '');
         if (error.refunded && claim.inference) {
@@ -901,6 +959,7 @@ export class Automation {
         if (error.refunded && run.options.manual) throw new TestnetError('MINER_REFUNDED', 'The manual request was refunded. You can try again when ready.');
       }
     }
+    if (feeLimited) return this.waitForOpeningFee(run);
     if (insufficient) {
       if (run.options.manual) throw new TestnetError('INFERENCE_FUNDS_LOW', 'The finalized wallet balance cannot cover the next available session and fees.');
       if (!entries.length) {
@@ -911,6 +970,7 @@ export class Automation {
       }
       return false;
     }
+    if (signedOnly) return this.waitForSignedOffer(run, lastFailure);
     const minimum = Math.min(...this.miners.entries.flatMap(entry => entry.minimum === null ? [] : [entry.minimum]));
     const message = lastFailure
       ? `No miner was ready. Last check on ${lastFailure}`
@@ -1224,6 +1284,7 @@ export class Automation {
     const key = this.signingKey();
     const result = await this.upstream.runInference(miner, key, {
       cost, prompt, via, index: run.sessions, useWalletBalance: run.options.useWalletBalance,
+      openingFeeCeiling: run.options.openingPolicy.openingFeeCeiling,
       waitForFunds: run.options.selection === 'auto' || !run.options.manual,
       checkEndpoint: miner.operator ? this.upstream.checkPublicMinerHost : undefined,
       onReachable: miner.operator ? () => this.miners.reachable(miner) : undefined,
@@ -1259,6 +1320,7 @@ export class Automation {
       },
     });
     if (result?.noOffer) return 'no offer';
+    if (result?.feeLimited) return 'fee limit';
     if (result?.needsFunds) {
       run.issueCode = 'INFERENCE_FUNDS_LOW';
       const message = 'The finalized wallet balance cannot cover the next session and opening fee.' +

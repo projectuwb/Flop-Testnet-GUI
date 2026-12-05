@@ -81,6 +81,7 @@
           <section class="workflow-control" aria-labelledby="burner-inference-label">
             <div class="section-top"><h3 id="burner-inference-label">Wallet inference</h3><div class="status-controls"><span id="burner-inference-status" class="badge">Stopped</span><button id="burner-inference-info" class="secondary status-info" type="button" aria-label="Explain inference status" aria-haspopup="dialog" disabled>ⓘ</button></div></div>
             <p id="burner-inference-detail" class="hint" role="status"></p>
+            <p id="active-opening-mode" class="hint" hidden></p>
             <p id="inference-quote" class="hint" hidden></p>
             <p id="burner-inference-next" class="hint"></p>
             <p id="last-paid-miner" class="hint"></p>
@@ -241,6 +242,20 @@
             </select>
           </label>
           <p id="route-help" class="hint"></p>
+          <form id="opening-policy" autocomplete="off" hidden>
+            <label>Default wallet-funded opening mode
+              <select id="opening-mode">
+                <option value="prefer">Prefer signed offers · allow force-open</option>
+                <option value="signed">Signed offers only</option>
+              </select>
+            </label>
+            <label>Opening-fee ceiling · test FLOP
+              <input id="opening-fee-ceiling" type="number" min="0" step="0.000001" placeholder="No ceiling">
+            </label>
+            <p id="opening-policy-hint" class="hint">Applies to the fee quoted before opening. A later recovery fee is separate.</p>
+            <button type="submit" class="secondary">Save opening policy</button>
+            <p id="opening-policy-status" class="hint" role="status" hidden></p>
+          </form>
           <form id="settings" autocomplete="off">
             <label>Manual request ceiling · test FLOP<input id="cost" type="number" min="0.000001" max="10" step="0.000001" value="0.1" required></label>
           </form>
@@ -286,6 +301,23 @@
     <p id="status-help-detail" class="hint" hidden></p>
     <p id="status-help-next" class="hint" hidden></p>
     <form method="dialog"><button class="secondary">Close</button></form>
+  </dialog>
+  <dialog id="start-dialog" aria-labelledby="start-dialog-title">
+    <h2 id="start-dialog-title">Start both</h2>
+    <form id="start-form">
+      <label>Inference opening mode
+        <select id="start-opening-mode" autofocus>
+          <option value="prefer">Prefer signed offers · allow force-open</option>
+          <option value="signed">Signed offers only</option>
+        </select>
+      </label>
+      <p id="start-opening-hint" class="hint"></p>
+      <p id="start-opening-fee" class="hint"></p>
+      <div class="buttons">
+        <button id="confirm-workflow-start" type="submit" class="primary">Start both</button>
+        <button id="cancel-workflow-start" type="button" class="secondary">Cancel</button>
+      </div>
+    </form>
   </dialog>
 </body>
 </html>

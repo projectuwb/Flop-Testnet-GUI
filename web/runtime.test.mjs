@@ -104,12 +104,14 @@ test('a signed-offer open journals its exact channel and requires only the openi
   const genesis = Buffer.from(GENESIS.slice(2), 'hex');
   const tx = '0x' + 'a'.repeat(64);
   let free = 1000n;
+  let openingFee = 130n;
   const events = [];
   const at = { query: { system: { account: async () => ({
     data: { free, frozen: 0n, reserved: 0n }, consumers: { isZero: () => true },
-  }) } }, call: { transactionPaymentApi: { queryInfo: async () => ({ partialFee: 130n }) } },
+  }) } }, call: { transactionPaymentApi: { queryInfo: async () => ({ partialFee: openingFee }) } },
   consts: { balances: { existentialDeposit: 10n } } };
   const options = {
+    openingFeeCeiling: 0.000001,
     active: () => true,
     prepare: async (intent, block, opening) => {
       assert.equal(intent.channelId, '0x' + Buffer.from(sdk.computeChannel.channelIdV1(genesis, accountBytes(agent), accountBytes(miner), 1n)).toString('hex'));
@@ -131,7 +133,13 @@ test('a signed-offer open journals its exact channel and requires only the openi
   assert.deepEqual(events, ['saved', 'sent']);
   free = 679n;
   await assert.rejects(submit('computeChannel', 'openChannelWithProfiledOffer', args), { code: 'INFERENCE_FEE_WAIT' });
+  free = 2_000_000_000_000n;
+  openingFee = 1_000_000_000_001n;
+  await assert.rejects(submit('computeChannel', 'openChannelWithProfiledOffer', args), { code: 'INFERENCE_OPENING_FEE_LIMIT' });
   assert.deepEqual(events, ['saved', 'sent']);
+  openingFee--;
+  await submit('computeChannel', 'openChannelWithProfiledOffer', args);
+  assert.deepEqual(events, ['saved', 'sent', 'saved', 'sent']);
 });
 
 test('the read-only wallet balance uses the finalized block and verifies the chain', async () => {

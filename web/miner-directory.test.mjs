@@ -156,6 +156,7 @@ test('an uncertain channel blocks rotation until the original refund is finalize
       return refunded ? { refunded: true, tx: transaction } : null;
     },
   });
+  runner.setOpeningPolicy({ signedOffersOnly: true, openingFeeCeiling: 0.5 });
   runner.startWorkflows('inference', { route: 'direct', drain: true });
   await until(() => runner.view('live').inferenceRun.status === 'Checking miner settlement' && !runner.view('live').busy);
   await runner.step('inference');
@@ -165,6 +166,32 @@ test('an uncertain channel blocks rotation until the original refund is finalize
   await runner.step('inference');
   await until(() => runner.view('live').stats.inferences === 1);
   assert.deepEqual(tried, ['edge-01', 'edge-02']);
+});
+
+test('signed-offer-only policy persists and retries without opening through force', async t => {
+  const attempts = [];
+  let highFee = false;
+  const runner = runnerFixture(t, {
+    runInference: async (_entry, _key, { via, openingFeeCeiling }) => {
+      attempts.push(via);
+      assert.equal(via, 'offer');
+      assert.equal(openingFeeCeiling, 0.5);
+      return highFee ? { feeLimited: true } : { noOffer: true };
+    },
+  });
+  const policy = { signedOffersOnly: false, openingFeeCeiling: 0.5 };
+  runner.setOpeningPolicy(policy);
+  assert.deepEqual(new Automation(runner.directory).view('live').openingPolicy, policy);
+  assert.throws(() => runner.startWorkflows('inference', { route: 'direct', openingMode: 'unknown' }), /Choose an opening mode/);
+  runner.startWorkflows('inference', { route: 'direct', drain: true, openingMode: 'signed' });
+  await until(() => runner.view('live').inferenceRun.status === 'Waiting for a signed offer');
+  assert.ok(attempts.length > 0);
+  assert.deepEqual(runner.view('live').openingPolicy, policy);
+  assert.throws(() => runner.setOpeningPolicy(policy), /Stop inference/);
+  highFee = true;
+  await runner.step('inference');
+  assert.equal(runner.view('live').inferenceRun.status, 'Waiting for lower fees');
+  assert.equal(runner.view('live').inferenceRun.active, true);
 });
 
 test('a recovery payment must match the original channel in a finalized block', async () => {

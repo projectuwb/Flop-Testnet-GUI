@@ -16,6 +16,10 @@ const prompts = [
   'List three ways to reduce unnecessary power use on a laptop.',
 ];
 
+function aboveOpeningCeiling(fee, ceiling) {
+  return ceiling != null && fee > (ceiling === 0 ? 0n : flopRaw(ceiling));
+}
+
 export function inferenceSettings(body) {
   accountBytes(body.miner);
   const endpoint = new URL(body.endpoint);
@@ -77,6 +81,9 @@ export function journaledOpening({ sdk, api, signer, settings, options, minimum,
       const amount = escrow + escrowFloor;
       const needed = fee + (fee > 0n && feeFloor > amount ? feeFloor : amount);
       options.onQuote?.(describeEscrow(prefix, free, minimum, free < needed ? 0n : escrow, fee));
+      if (aboveOpeningCeiling(fee, options.openingFeeCeiling)) {
+        throw new TestnetError('INFERENCE_OPENING_FEE_LIMIT', 'The latest opening fee quote exceeds the configured ceiling.');
+      }
       if (free < needed) throw new TestnetError('INFERENCE_FEE_WAIT', prefix + ' and its latest opening fee exceed the finalized balance.');
     });
     if (!options.active()) throw new TestnetError('INFERENCE_STOPPED', 'Runner stopped before opening the channel.');
@@ -199,6 +206,7 @@ export async function runInference(settings, key, options) {
   } catch (error) {
     if (error.code === 'INFERENCE_STOPPED') return null;
     const openingError = error.cause?.code ? error.cause : error;
+    if (openingError.code === 'INFERENCE_OPENING_FEE_LIMIT') return { feeLimited: true };
     if (openingError.code === 'INFERENCE_FEE_WAIT') return { needsFunds: true };
     if (openingError.code === 'MINER_OPEN_REJECTED') throw openingError;
     const diagnostics = getDirectSessionDiagnostics(error);

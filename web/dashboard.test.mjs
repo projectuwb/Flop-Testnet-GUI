@@ -324,7 +324,7 @@ test('a phone link pairs once, controls the runner, and cannot access laptop set
   assert.equal((await request('export-wallet', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
   assert.equal((await request('gateway', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
   assert.equal((await request('restore-preview', { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
-  for (const path of ['import-wallet', 'select-wallet', 'unlock-wallet', 'lock-wallet']) {
+  for (const path of ['import-wallet', 'select-wallet', 'unlock-wallet', 'lock-wallet', 'inference-opening-policy']) {
     assert.equal((await request(path, { auth: phoneToken, origin: mobileOrigin, body: {} })).status, 403);
   }
   assert.equal((await (await request('state?accounts=1', { auth: phoneToken, origin: mobileOrigin })).json()).accounts, undefined);

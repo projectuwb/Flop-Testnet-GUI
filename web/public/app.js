@@ -181,6 +181,8 @@ const statusHelp = {
   'Checking wallet balance': 'The app reads the finalized wallet balance before it chooses a miner.',
   'Finding a miner': 'The app checks current miner terms against the finalized wallet balance.',
   'Waiting for a miner': 'No eligible miner was ready. The app will refresh its checks and try again.',
+  'Waiting for a signed offer': 'The runner will check again for signed miner terms within your escrow budget.',
+  'Waiting for lower fees': 'The runner will retry when it can check a new quote within your opening-fee ceiling.',
   'Runtime update required': 'The installed SDK cannot sign on the current Testnet runtime. Install a compatible FLOP Console update. Claims and balance checks can continue.',
   'Checking miner settlement': 'The app is checking the original channel. It can choose a replacement after a confirmed settlement or refund.',
   'Balance too low': 'Inference stopped because the finalized wallet balance could not cover another session at this cap. After funding the wallet, you can start inference again.',
@@ -236,6 +238,28 @@ function formatQuote(quote) {
   const amount = raw => flopNumber.format(Number(raw) / 1e18);
   return quote.route + ' · ' + quote.miner + ' · Balance ' + amount(quote.balance) + ' FLOP · Minimum ' +
     amount(quote.minimum) + ' · Escrow ' + amount(quote.escrow) + ' · Opening fee ' + amount(quote.fee);
+}
+
+let openingPolicyAddress, openingPolicyKey;
+function renderOpeningPolicy(state, locked) {
+  const visible = snapshot.desktop && ['laptop', 'imported'].includes(state.wallet?.kind);
+  show('opening-policy', visible);
+  if (!visible) return;
+  const policy = state.openingPolicy;
+  if (openingPolicyAddress !== state.wallet.address) {
+    openingPolicyAddress = state.wallet.address;
+    show('opening-policy-status', false);
+  }
+  const key = JSON.stringify([state.wallet.address, policy]);
+  if (openingPolicyKey !== key) {
+    openingPolicyKey = key;
+    el('opening-mode').value = policy.signedOffersOnly ? 'signed' : 'prefer';
+    el('opening-fee-ceiling').value = policy.openingFeeCeiling ?? '';
+  }
+  for (const input of el('opening-policy').elements) input.disabled = locked;
+  text('opening-policy-hint', locked && (state.inferenceRun.active || state.inferenceRun.busy)
+    ? 'Stop inference to change this policy.'
+    : 'Applies to the fee quoted before opening. A later recovery fee is separate.');
 }
 
 let accountsRendered;
@@ -332,6 +356,7 @@ function render() {
   show('tab-phone', snapshot.desktop);
   if (view === 'accounts') renderAccounts(state, locked, importedLocked);
   const inferenceLocked = !connected || busy || inference.active || inference.busy;
+  renderOpeningPolicy(state, inferenceLocked);
   const needsRecovery = !inference.active && state.inferenceHold;
   if (document.activeElement !== el('cost') && !busy) el('cost').value = state.inferenceCeiling;
   renderWorkflow('claims', 'Claims', claims, state.pending && !claims.active ? 'A signed claim is saved for recovery.' : '');
@@ -346,6 +371,9 @@ function render() {
   const latestQuote = inference.quotes?.at(-1);
   show('inference-quote', !!latestQuote);
   text('inference-quote', latestQuote ? 'Last quote · ' + formatQuote(latestQuote) : '');
+  const activePolicy = state.options?.route === 'direct' && inference.active ? state.options.openingPolicy : null;
+  show('active-opening-mode', !!activePolicy);
+  if (activePolicy) text('active-opening-mode', activePolicy.signedOffersOnly ? 'Signed offers only' : 'Signed offers preferred · force-open allowed');
   text('last-paid-miner', lastPaid ? `Last paid · ${lastPaid.label} · ${flopNumber.format(lastPaid.spent)} FLOP · ${time.format(lastPaid.at)}` : '');
   if (state.gatewayPending) el('route').value = 'gateway';
   show('miner-details', snapshot.desktop && laptopWallet);
@@ -471,6 +499,7 @@ el('copy-diagnostics').onclick = async () => {
   const balance = snapshot?.walletBalance;
   const vouchers = snapshot?.voucherBalance;
   const network = snapshot?.testnetRuntime;
+  const openingPolicy = live?.options?.route === 'direct' ? live.options.openingPolicy : live?.openingPolicy;
   const report = [
     'FLOP Console · Testnet diagnostics',
     'Time: ' + new Date().toISOString(),
@@ -511,6 +540,8 @@ el('copy-diagnostics').onclick = async () => {
       (live.options.useWalletBalance ? 'maximum affordable escrow' : live.options.cost + ' FLOP ceiling per session') +
       (live.options.route === 'direct' ? ' · ' + live.options.selection : '')] : []),
     ...(live?.inferenceRun.quotes ?? []).map(quote => 'Inference quote · ' + formatQuote(quote)),
+    ...(openingPolicy ? ['Opening policy · ' + (openingPolicy.signedOffersOnly ? 'Signed offers only' : 'Force-open allowed') +
+      ' · ' + (openingPolicy.openingFeeCeiling == null ? 'No fee ceiling' : 'Fee ceiling ' + openingPolicy.openingFeeCeiling + ' test FLOP')] : []),
     ...(live?.gatewayPending ? ['Gateway recovery: saved receipt pending'] : []),
     ...(live?.inferenceHold ? ['Direct miner recovery: channel ' + live.inferenceHold] : []),
     ...(live?.minerDirectoryIssue ? ['Miner directory: ' + live.minerDirectoryIssue] : []),
@@ -690,6 +721,20 @@ el('verify-claim-form').onsubmit = event => {
 el('run-stats').onclick = () => { lifetime = false; render(); };
 el('total-stats').onclick = () => { lifetime = true; render(); };
 el('settings').onsubmit = event => event.preventDefault();
+el('opening-policy').oninput = () => show('opening-policy-status', false);
+el('opening-policy').onsubmit = event => {
+  event.preventDefault();
+  const fee = el('opening-fee-ceiling');
+  if (!fee.reportValidity()) return;
+  void act(async () => {
+    await api('inference-opening-policy', {
+      signedOffersOnly: el('opening-mode').value === 'signed',
+      openingFeeCeiling: fee.value === '' ? null : fee.valueAsNumber,
+    });
+    text('opening-policy-status', 'Opening policy saved.');
+    show('opening-policy-status', true);
+  })();
+};
 el('keep-awake').onchange = () => {
   const enabled = el('keep-awake').checked;
   void act(() => api('power', { enabled }))();
@@ -809,6 +854,13 @@ el('miner-settings').onsubmit = event => {
   })();
 };
 
+let workflowToStart;
+function explainStartMode() {
+  text('start-opening-hint', el('start-opening-mode').value === 'signed'
+    ? 'Wait for a signed miner offer that fits your wallet.'
+    : 'If no signed offer fits, the runner can pay to open a channel before the miner accepts.');
+}
+
 function startWorkflow(target) {
   const needsInference = target !== 'claims' && !snapshot.live.inferenceRun.active;
   if (needsInference && snapshot.live.gatewayPending) {
@@ -816,8 +868,31 @@ function startWorkflow(target) {
     el('resume-inference').focus();
     return;
   }
+  if (needsInference) {
+    workflowToStart = target;
+    const { signedOffersOnly, openingFeeCeiling } = snapshot.live.openingPolicy;
+    el('start-opening-mode').value = signedOffersOnly ? 'signed' : 'prefer';
+    const label = target === 'both' ? 'Start both' : 'Start inference';
+    text('start-dialog-title', label);
+    text('confirm-workflow-start', label);
+    text('start-opening-fee', openingFeeCeiling === null ? 'No opening-fee ceiling configured.'
+      : 'Opening-fee ceiling ' + openingFeeCeiling + ' test FLOP.');
+    explainStartMode();
+    el('start-dialog').showModal();
+    return;
+  }
   void act(() => api('start', { target }))();
 }
+
+el('start-opening-mode').onchange = explainStartMode;
+el('cancel-workflow-start').onclick = () => el('start-dialog').close();
+el('start-form').onsubmit = event => {
+  event.preventDefault();
+  const target = workflowToStart;
+  const openingMode = el('start-opening-mode').value;
+  el('start-dialog').close();
+  void act(() => api('start', { target, openingMode }))();
+};
 
 function toggleWorkflow(target, active) {
   if (active) void act(() => api('stop', { target }))();
