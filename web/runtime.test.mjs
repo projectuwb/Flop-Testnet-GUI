@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { prepareDependencies } from './launch-windows.mjs';
 import { createBalanceReader, WalletBalance } from './wallet-balance.mjs';
-import { GENESIS } from './testnet.mjs';
+import { accountBytes, GENESIS } from './testnet.mjs';
 import { availableEscrow } from './inference-budget.mjs';
+import { journaledOpening } from './inference.mjs';
 import { readRuntime, TestnetRuntime } from './testnet-runtime.mjs';
 
 test('fresh extracted folders share the dependencies, even after the old folder is deleted', t => {
@@ -94,6 +95,43 @@ test('automatic escrow uses the spendable remainder and skips a miner when it ca
   assert.equal(await availableEscrow(1000n, 20n, 900n, fee, 11n), 959n);
   assert.equal(await availableEscrow(1000n, 20n, 960n, fee, 11n), 0n);
   assert.equal(await availableEscrow(50n, 20n, 40n, fee, 11n), 0n);
+});
+
+test('a signed-offer open journals its exact channel and requires only the opening cost', async () => {
+  const sdk = await import('@flop-labs/sdk');
+  const agent = '5F6yR4Zwx2vnfbe47FtqeQVJwKpR2Xoc6oppLisbjMShsF6A';
+  const miner = '5Fs8Yr6E34egZvC2j8kVzwnWxQzKVpP4QBEXYWDfQBi6oms2';
+  const genesis = Buffer.from(GENESIS.slice(2), 'hex');
+  const tx = '0x' + 'a'.repeat(64);
+  let free = 1000n;
+  const events = [];
+  const at = { query: { system: { account: async () => ({
+    data: { free, frozen: 0n, reserved: 0n }, consumers: { isZero: () => true },
+  }) } }, call: { transactionPaymentApi: { queryInfo: async () => ({ partialFee: 130n }) } },
+  consts: { balances: { existentialDeposit: 10n } } };
+  const options = {
+    active: () => true,
+    prepare: async (intent, block, opening) => {
+      assert.equal(intent.channelId, '0x' + Buffer.from(sdk.computeChannel.channelIdV1(genesis, accountBytes(agent), accountBytes(miner), 1n)).toString('hex'));
+      assert.equal(intent.escrow, '550');
+      assert.equal(block, 32);
+      assert.deepEqual(opening, { tx, birth: 32, expires: 96 });
+      events.push('saved');
+    },
+  };
+  const submitter = { prepare: async (_, method, args, check) => {
+    assert.equal(method, 'openChannelWithProfiledOffer');
+    await check(at, Uint8Array.of(1, 2));
+    return { txHash: tx, eraBirth: 32n, eraPeriod: 64n, send: async () => events.push('sent') };
+  } };
+  const submit = journaledOpening({ sdk, api: { genesisHash: { toU8a: () => genesis } },
+    signer: { address: agent }, settings: { miner }, options, minimum: 550n, route: 'offer', submitter });
+  const args = [{ nonce: 1n }, null, null, null, null, 550n];
+  await submit('computeChannel', 'openChannelWithProfiledOffer', args);
+  assert.deepEqual(events, ['saved', 'sent']);
+  free = 679n;
+  await assert.rejects(submit('computeChannel', 'openChannelWithProfiledOffer', args), { code: 'INFERENCE_FEE_WAIT' });
+  assert.deepEqual(events, ['saved', 'sent']);
 });
 
 test('the read-only wallet balance uses the finalized block and verifies the chain', async () => {

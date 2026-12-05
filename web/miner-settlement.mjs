@@ -1,5 +1,6 @@
 import { accountBytes, GENESIS, RPC, requestJson } from './testnet.mjs';
 import { createFinalizedReader } from './wallet-balance.mjs';
+import { walletFloors } from './inference-budget.mjs';
 
 const terminalEvents = ['Settled', 'TimedOutRefunded', 'ForceOpenExpired'];
 
@@ -59,7 +60,7 @@ function matchesAccount(a, b) {
   return accountBytes(a.toString()).equals(accountBytes(b));
 }
 
-export async function observeMiner(api, head, { intent, recovery, nextBlock, canSign }) {
+export async function observeMiner(api, head, { intent, recovery, opening, nextBlock, canSign }) {
   const height = (await api.rpc.chain.getHeader(head)).number.toNumber();
   const raw = await api.query.computeChannel.channels.at(head, intent.channelId);
   if (raw.isSome && !raw.unwrap().state.isClosed) {
@@ -88,10 +89,14 @@ export async function observeMiner(api, head, { intent, recovery, nextBlock, can
     if (first <= last) {
       const terminal = await scanTerminal(api, intent, first, last);
       if (terminal) return terminal;
+      if (opening && last === height && height >= opening.expires) return { unopened: true };
       return { waiting: true, detail: `Checking finalized channel events through block ${last}.`, nextBlock: last + 1,
         checkingHistory: last < height };
     }
   }
+  // The journaled open can only land inside its signed mortal era. Any opened
+  // channel would still be in storage or leave a terminal event in the scan.
+  if (opening && height >= opening.expires && nextBlock > height) return { unopened: true };
   // A 404 or missing storage value does not establish a refund or a failed open.
   // The explorer can supply a block locator, which we verify on the chain.
   const { response, data } = await requestJson('FLOP Scan channel history', 'https://testnet.flopscan.io/api/compute-channels/' + intent.channelId,
@@ -119,7 +124,16 @@ async function recoverMiner(intent, method, options) {
     const head = await api.rpc.chain.getFinalizedHead();
     const fresh = await observeMiner(api, head, { intent, canSign: options.active() });
     if (fresh.method !== method || !options.active()) return fresh;
-    const prepared = await new computeChannel.FlopChainSubmitter(api, signer, true).prepare('computeChannel', method, [intent.channelId]);
+    const prepared = await new computeChannel.FlopChainSubmitter(api, signer, true).prepare('computeChannel', method, [intent.channelId],
+      async (at, bytes) => {
+        const [account, fee] = await Promise.all([
+          at.query.system.account(signer.address), at.call.transactionPaymentApi.queryInfo(bytes, bytes.length),
+        ]);
+        const { free, feeFloor } = walletFloors(account, at.consts.balances.existentialDeposit);
+        if (free < BigInt(fee.partialFee.toString()) + feeFloor) {
+          throw new Error('The wallet cannot cover the current ' + method + ' fee. Recovery will check again.');
+        }
+      });
     if (!options.active()) return fresh;
     const birth = Number(prepared.eraBirth);
     const recovery = { tx: prepared.txHash, birth, expires: birth + Number(prepared.eraPeriod), method };
@@ -143,7 +157,8 @@ async function recoverMiner(intent, method, options) {
 export async function readMinerSettlement(intent, options = {}) {
   const { channelId, escrow } = intent;
   if (!/^0x[0-9a-f]{64}$/i.test(channelId ?? '') || !/^\d{1,39}$/.test(escrow ?? '')) return null;
-  const status = await queryMiner({ intent, recovery: options.recovery, nextBlock: options.nextBlock, canSign: !!options.active?.() });
+  const status = await queryMiner({ intent, recovery: options.recovery, opening: options.opening,
+    nextBlock: options.nextBlock, canSign: !!options.active?.() });
   if (status?.method && options.active?.()) return recoverMiner(intent, status.method, options);
   return status;
 }

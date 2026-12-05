@@ -11,6 +11,7 @@ const publishers = new Map([
   ['joachimber', { name: 'FLOP Mesh', host: /^m\d{2,3}\.flopmesh\.com$/ }],
   ['AMCONSEIL', { name: 'Collectif FLOP', host: /^antju2?\.5-am\.fr$/ }],
   ['BloodMaryDev', { name: 'Ambitious Labs', host: /^m\d{2}\.ambitiouslabs\.duckdns\.org$/ }],
+  ['woodfuturebj-boop', { name: 'GPUPark', host: /^m\d{1,2}\.gpupark\.xyz$/ }],
 ]);
 const tensorMeshFeed = 'https://flop.tensormesh.app/api/miners';
 const seed = JSON.parse(readFileSync(new URL('./miners-seed.json', import.meta.url), 'utf8'));
@@ -189,9 +190,9 @@ export class MinerDirectory {
     };
   }
 
-  candidateList(ceiling, proven, preferred, wallet) {
+  candidateList(ceiling, proven, preferred, wallet, signedOffers = false) {
     return this.view(proven).miners.filter(entry =>
-      entry.miner !== wallet && minerCost(entry, ceiling) !== null &&
+      entry.miner !== wallet && (signedOffers || minerCost(entry, ceiling) !== null) &&
       (this.failures.get(entry.miner)?.until ?? 0) <= Date.now() &&
       !(entry.chainActive === false && Date.now() - entry.chainChecked < statusInterval)
     ).sort((a, b) =>

@@ -1,9 +1,15 @@
 import { createPrivateKey } from 'node:crypto';
 import { isIP } from 'node:net';
 import { accountBytes, GENESIS, RPC, TestnetError } from './testnet.mjs';
-import { availableEscrow, flopRaw } from './inference-budget.mjs';
+import { availableEscrow, flopRaw, describeEscrow, walletFloors } from './inference-budget.mjs';
 
 const FLOP = 10n ** 18n;
+const mailbox = 'https://mailbox.testnet.flop.network';
+const offerSources = new Map([
+  ['Ambitious Labs', 'https://ambitiouslabs.duckdns.org'],
+  ['GPUPark', 'https://gpupark.xyz'],
+  ['FLOP Mesh', 'https://flopmesh.com'],
+]);
 const prompts = [
   'Explain how to verify a downloaded file with a checksum in three sentences.',
   'Summarize what a blockchain genesis hash identifies.',
@@ -40,19 +46,63 @@ export async function probeMiner(settings) {
   return probe.status;
 }
 
-export async function estimateWalletEscrow(api, finalized, signer, settings, free, reserve) {
-  const minimum = settings.minimum == null ? 1n : flopRaw(settings.minimum);
-  if (free <= reserve + minimum) return { escrow: 0n, recoveryFee: 0n };
-  const hash = '0x' + '00'.repeat(32);
-  const tx = api.tx.computeChannel;
-  const fee = async call => BigInt((await call.paymentInfo(signer)).partialFee.toString());
-  const recoveryFees = await Promise.all([tx.expireForceOpen(hash), tx.timeout(hash), tx.finalize(hash)].map(fee));
-  const recoveryFee = recoveryFees.reduce((largest, value) => value > largest ? value : largest, 0n);
-  const blockMillis = BigInt(finalized.consts.babe.expectedBlockTime.toString());
-  const duration = (1_200_000n + blockMillis - 1n) / blockMillis;
-  const escrow = await availableEscrow(free, reserve, minimum, amount => fee(tx.forceOpen(settings.miner, hash, hash, hash, 0, hash,
-    { max_turns: 1, max_duration: duration.toString(), reattest_every: 1 }, amount, '0')), recoveryFee);
-  return { escrow, recoveryFee };
+// The pinned SDK's runtime port supplies registry verification, signed offers,
+// and the worker protocol. Use our submitter to save the exact opening before broadcast.
+async function directRuntime(options) {
+  const url = new URL('./compute-channel/direct-session-chain.js', import.meta.resolve('@flop-labs/sdk'));
+  const { createDirectSessionRuntime } = await import(url);
+  return createDirectSessionRuntime(options);
+}
+
+export function journaledOpening({ sdk, api, signer, settings, options, minimum, route, submitter }) {
+  const prefix = route === 'offer' ? 'Signed offer' : 'Force-open';
+  return async (pallet, method, args) => {
+    if (pallet !== 'computeChannel' || !['forceOpen', 'openChannelWithOffer', 'openChannelWithProfiledOffer'].includes(method)) {
+      return submitter.submit(pallet, method, args);
+    }
+    const escrow = BigInt(route === 'offer' ? args[5] : args[7]);
+    const nonce = BigInt(route === 'offer' ? args[0].nonce : args[8]);
+    const channelId = sdk.computeChannel.channelIdV1(api.genesisHash.toU8a(), accountBytes(signer.address),
+      accountBytes(settings.miner), nonce);
+    const intent = {
+      agent: signer.address, miner: settings.miner, model: settings.model, route,
+      channelId: '0x' + Buffer.from(channelId).toString('hex'), nonce: String(nonce), escrow: String(escrow),
+    };
+    const prepared = await submitter.prepare(pallet, method, args, async (at, bytes) => {
+      const [account, quote] = await Promise.all([
+        at.query.system.account(signer.address), at.call.transactionPaymentApi.queryInfo(bytes, bytes.length),
+      ]);
+      const { free, escrowFloor, feeFloor } = walletFloors(account, at.consts.balances.existentialDeposit);
+      const fee = BigInt(quote.partialFee.toString());
+      const amount = escrow + escrowFloor;
+      const needed = fee + (fee > 0n && feeFloor > amount ? feeFloor : amount);
+      options.onQuote?.(describeEscrow(prefix, free, minimum, free < needed ? 0n : escrow, fee));
+      if (free < needed) throw new TestnetError('INFERENCE_FEE_WAIT', prefix + ' and its latest opening fee exceed the finalized balance.');
+    });
+    if (!options.active()) throw new TestnetError('INFERENCE_STOPPED', 'Runner stopped before opening the channel.');
+    await options.prepare(intent, Number(prepared.eraBirth), {
+      tx: prepared.txHash, birth: Number(prepared.eraBirth), expires: Number(prepared.eraBirth + prepared.eraPeriod),
+    });
+    try {
+      return await prepared.send();
+    } catch (error) {
+      if (error instanceof sdk.FinalizedTransactionError && error.txHash === prepared.txHash) {
+        await options.openRejected?.(intent);
+        throw new TestnetError('MINER_OPEN_REJECTED', prefix + ' was rejected on chain. ' + error.message);
+      }
+      throw error;
+    }
+  };
+}
+
+async function chooseOffer(sdk, api, identity, settings, budget) {
+  const operator = offerSources.get(settings.operator);
+  const sources = operator ? [mailbox, operator] : [mailbox];
+  const results = await Promise.allSettled(sources.map(indexerUrl => sdk.listDirectSessionOffers({
+    api, indexerUrl, miner: settings.miner, modelHash: identity.modelHash, precision: identity.precision, maxFlop: budget,
+  })));
+  return results.flatMap(result => result.status === 'fulfilled' ? result.value.offers : [])
+    .sort((a, b) => a.offer.minEscrow < b.offer.minEscrow ? -1 : a.offer.minEscrow > b.offer.minEscrow ? 1 : 0)[0];
 }
 
 export async function loadBurnerSigner(key) {
@@ -70,57 +120,71 @@ export async function loadBurnerSigner(key) {
 }
 
 export async function runInference(settings, key, options) {
-  const [{ FlopClient, runDirectSession, computeChannel, getDirectSessionDiagnostics }, signer] = await Promise.all([
-    import('@flop-labs/sdk'), loadBurnerSigner(key),
-  ]);
+  const [sdk, signer] = await Promise.all([import('@flop-labs/sdk'), loadBurnerSigner(key)]);
+  const { FlopClient, runDirectSession, computeChannel, getDirectSessionDiagnostics } = sdk;
   if (accountBytes(signer.address).equals(accountBytes(settings.miner))) {
     throw new Error('Choose a miner account independent of the laptop wallet.');
   }
-  // The SDK watches finalized submissions over WebSocket and validates the
-  // named miner's finalized calibration, model identity and signed turn.
   const client = await FlopClient.createWithKeypair(RPC.replace('https:', 'wss:'), signer, { expectedGenesisHash: GENESIS })
     .catch(error => {
       if (!error.message.startsWith('RPC unreachable:')) throw error;
       throw new TestnetError('INFERENCE_RPC_UNREACHABLE', 'The testnet RPC could not be reached to check the wallet balance.');
     });
   try {
-    const head = await client.api.rpc.chain.getFinalizedHead();
-    const finalized = await client.api.at(head);
-    const balance = await finalized.query.system.account(signer.address);
-    const free = BigInt(balance.data.free.toString());
-    const frozen = BigInt(balance.data.frozen.toString());
-    const deposit = BigInt(finalized.consts.balances.existentialDeposit.toString());
-    const reserve = frozen > deposit ? frozen : deposit;
-    const { escrow, recoveryFee } = options.useWalletBalance
-      ? await estimateWalletEscrow(client.api, finalized, signer, settings, free, reserve)
-      : { escrow: flopRaw(options.cost), recoveryFee: 0n };
-    if (!escrow || free < escrow + reserve) {
-      throw new TestnetError('INFERENCE_FUNDS_LOW', 'Finalized balance cannot cover the requested escrow and fees.');
-    }
+    const api = client.api;
+    const head = await api.rpc.chain.getFinalizedHead();
+    const at = await api.at(head);
+    const { free, escrowFloor, feeFloor } = walletFloors(await at.query.system.account(signer.address), at.consts.balances.existentialDeposit);
+    const budget = options.useWalletBalance ? free - escrowFloor : flopRaw(options.cost);
+    if (budget <= 0n) return { needsFunds: true };
+    const chat = {
+      version: 'flop.chat-turn.v2', model: settings.model, max_tokens: 128,
+      messages: [{ role: 'user', content: options.prompt ?? prompts[options.index % prompts.length] }],
+    };
+    const route = options.via ?? 'force';
+    const config = { ...settings, api, signer, chat, via: route,
+      ...(route === 'force' ? { maxDurationSeconds: 1200 } : {}) };
+    const runtime = await directRuntime(config);
+    const identity = await runtime.resolveIdentity();
+    const offer = route === 'offer' ? await chooseOffer(sdk, api, identity, settings, budget) : null;
+    if (route === 'offer' && !offer) return { noOffer: true };
+    const minimum = offer ? offer.offer.minEscrow : settings.minimum == null ? 1n : flopRaw(settings.minimum);
+    const tx = api.tx.computeChannel;
+    const placeholder = '0x' + '00'.repeat(32);
+    const signature = '0x' + '00'.repeat(64);
+    const opening = amount => {
+      if (!offer) return tx.forceOpen(settings.miner, identity.modelHash, identity.measuredRoot, identity.decodePolicyHash,
+        identity.precision, placeholder, { max_turns: 1, max_duration: String(runtime.maxDuration), reattest_every: 1 },
+        amount, '18446744073709551615');
+      const signed = offer.offer;
+      const args = [computeChannel.toExtrinsicSessionOffer(signed), offer.minerSignature, identity.measuredRoot,
+        identity.decodePolicyHash, placeholder, amount, signature, 'Standard'];
+      return signed.feeProfile === undefined ? tx.openChannelWithOffer(...args)
+        : tx.openChannelWithProfiledOffer(...args, signed.feeProfile);
+    };
+    const feeFor = async amount => BigInt((await opening(amount).paymentInfo(signer)).partialFee.toString());
+    const floor = minimum > 0n ? minimum : 1n;
+    const fee = await feeFor(options.useWalletBalance ? floor : budget);
+    const affordable = options.useWalletBalance
+      ? await availableEscrow(free, escrowFloor, floor, feeFor, 0n) : budget;
+    const escrow = affordable >= floor && free >= fee + (feeFloor > affordable + escrowFloor ? feeFloor : affordable + escrowFloor)
+      ? affordable : 0n;
+    options.onQuote?.(describeEscrow(offer ? 'Signed offer' : 'Force-open', free, minimum, escrow, fee));
+    if (!escrow) return { needsFunds: true };
     if (!options.active()) return null;
     await options.checkEndpoint?.(settings.endpoint);
     await probeMiner(settings);
     options.onReachable?.();
     if (!options.active()) return null;
-    const chat = {
-      version: 'flop.chat-turn.v2', model: settings.model, max_tokens: 128,
-      messages: [{ role: 'user', content: options.prompt ?? prompts[options.index % prompts.length] }],
-    };
+    const submitter = new computeChannel.FlopChainSubmitter(api, signer, true);
+    const submit = journaledOpening({ sdk, api, signer, settings, options, minimum, route, submitter });
+    runtime.chain = new computeChannel.ComputeChannelChainClient({ submit });
+    runtime.resolveIdentity = async () => identity;
+    runtime.offers = async () => offer ? [offer] : [];
     const result = await runDirectSession({
-      ...settings, api: client.api, signer, maxFlop: escrow, chat,
-      maxDurationSeconds: 1200, via: 'force',
-      onPrepared: async intent => {
-        const sessionKey = computeChannel.SessionKey.fromSeed(Buffer.from(intent.sessionSeed.slice(2), 'hex'));
-        const fee = await client.api.tx.computeChannel.forceOpen(intent.miner, intent.modelHash, intent.measuredRoot,
-          intent.decodePolicyHash, intent.precision, sessionKey.publicKey,
-          { max_turns: 1, max_duration: intent.maxDuration, reattest_every: 1 }, intent.escrow, intent.nonce).paymentInfo(signer);
-        if (free < escrow + reserve + recoveryFee + BigInt(fee.partialFee.toString())) {
-          throw new TestnetError('INFERENCE_FUNDS_LOW', 'Finalized balance cannot cover the requested escrow and estimated opening fee.');
-        }
-        await options.prepare(intent, (await client.api.rpc.chain.getHeader(head)).number.toNumber());
-      },
+      ...config, maxFlop: escrow,
       onVerified: (receipt, settlement) => options.verify(receipt, settlement, computeChannel.renderDirectChat(receipt, chat).content),
-    });
+    }, runtime);
     const { settlement } = result;
     if (typeof settlement.minerPaid !== 'bigint' || typeof settlement.burned !== 'bigint') {
       throw new Error('Settlement is posted but has not finalized. Review the channel before spending again.');
@@ -133,9 +197,15 @@ export async function runInference(settings, key, options) {
     return { spent: Number(spent) / Number(FLOP), minerPaid: Number(settlement.minerPaid) / Number(FLOP),
       channel: '0x' + Buffer.from(result.channelId).toString('hex'), tx: result.settleTx, output: result.reply };
   } catch (error) {
-    if (error.code === 'INFERENCE_FUNDS_LOW' && options.waitForFunds) return { needsFunds: true };
+    if (error.code === 'INFERENCE_STOPPED') return null;
+    const openingError = error.cause?.code ? error.cause : error;
+    if (openingError.code === 'INFERENCE_FEE_WAIT') return { needsFunds: true };
+    if (openingError.code === 'MINER_OPEN_REJECTED') throw openingError;
     const diagnostics = getDirectSessionDiagnostics(error);
     if (!diagnostics) {
+      if (/finalized head is .* old|finality lags too far behind|finalized block's timestamp is unreadable/i.test(error.message)) {
+        throw new TestnetError('INFERENCE_RPC_UNREACHABLE', 'The SDK could not verify fresh Testnet finality for an opening. It will check again.');
+      }
       if (error.message.startsWith('named miner has no active calibration')) {
         throw new TestnetError('MINER_UNCALIBRATED', 'The miner has no active finalized calibration.');
       }

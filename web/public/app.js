@@ -232,6 +232,12 @@ function walletLabel(wallet) {
   return { laptop: 'Laptop burner', imported: 'Imported SubWallet', mobile: 'Connected SubWallet' }[wallet?.kind];
 }
 
+function formatQuote(quote) {
+  const amount = raw => flopNumber.format(Number(raw) / 1e18);
+  return quote.route + ' · ' + quote.miner + ' · Balance ' + amount(quote.balance) + ' FLOP · Minimum ' +
+    amount(quote.minimum) + ' · Escrow ' + amount(quote.escrow) + ' · Opening fee ' + amount(quote.fee);
+}
+
 let accountsRendered;
 function renderAccounts(state, locked, importedLocked) {
   const accounts = snapshot.accounts ?? [];
@@ -323,6 +329,7 @@ function render() {
   text('wallet-status', configured ? walletName + ' · ' + state.wallet.address + (importedLocked ? ' · Locked' : '')
     : 'Choose a wallet in Accounts or connect SubWallet.');
   show('tab-accounts', snapshot.desktop);
+  show('tab-phone', snapshot.desktop);
   if (view === 'accounts') renderAccounts(state, locked, importedLocked);
   const inferenceLocked = !connected || busy || inference.active || inference.busy;
   const needsRecovery = !inference.active && state.inferenceHold;
@@ -336,6 +343,9 @@ function render() {
     : state.minerSelection === 'pinned' && state.inference ? state.inference.model + ' · Selected miner'
     : 'Automatic miner selection · uses available wallet balance');
   const lastPaid = state.lastPaidMiner;
+  const latestQuote = inference.quotes?.at(-1);
+  show('inference-quote', !!latestQuote);
+  text('inference-quote', latestQuote ? 'Last quote · ' + formatQuote(latestQuote) : '');
   text('last-paid-miner', lastPaid ? `Last paid · ${lastPaid.label} · ${flopNumber.format(lastPaid.spent)} FLOP · ${time.format(lastPaid.at)}` : '');
   if (state.gatewayPending) el('route').value = 'gateway';
   show('miner-details', snapshot.desktop && laptopWallet);
@@ -500,6 +510,7 @@ el('copy-diagnostics').onclick = async () => {
     ...(live?.options ? ['Inference settings: ' + routeLabels[live.options.route] + ' · ' +
       (live.options.useWalletBalance ? 'maximum affordable escrow' : live.options.cost + ' FLOP ceiling per session') +
       (live.options.route === 'direct' ? ' · ' + live.options.selection : '')] : []),
+    ...(live?.inferenceRun.quotes ?? []).map(quote => 'Inference quote · ' + formatQuote(quote)),
     ...(live?.gatewayPending ? ['Gateway recovery: saved receipt pending'] : []),
     ...(live?.inferenceHold ? ['Direct miner recovery: channel ' + live.inferenceHold] : []),
     ...(live?.minerDirectoryIssue ? ['Miner directory: ' + live.minerDirectoryIssue] : []),
@@ -657,7 +668,7 @@ async function loadCatalog() {
 
 function selectTab(next) {
   view = next;
-  for (const tab of ['console', 'inference', 'accounts']) {
+  for (const tab of ['console', 'inference', 'accounts', 'phone']) {
     show(tab + '-view', tab === next);
     el('tab-' + tab).setAttribute('aria-pressed', String(tab === next));
   }
@@ -666,6 +677,7 @@ function selectTab(next) {
 }
 el('tab-console').onclick = () => selectTab('console');
 el('tab-inference').onclick = () => selectTab('inference');
+el('tab-phone').onclick = () => selectTab('phone');
 el('tab-accounts').onclick = () => {
   selectTab('accounts');
   void refresh().catch(disconnected);

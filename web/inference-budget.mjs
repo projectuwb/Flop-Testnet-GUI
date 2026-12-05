@@ -18,12 +18,29 @@ export function flopRaw(value) {
 }
 
 export async function availableEscrow(free, reserve, minimum, openingFee, recoveryFee) {
-  if (free <= reserve + minimum) return 0n;
+  if (free < reserve + minimum) return 0n;
   const available = free - reserve - recoveryFee;
-  if (available <= minimum) return 0n;
+  if (available < minimum) return 0n;
   let escrow = available - await openingFee(available);
-  if (escrow <= 0n) return 0n;
-  const verifiedFee = await openingFee(escrow);
-  if (escrow + verifiedFee > available) escrow = available - verifiedFee;
-  return escrow >= minimum ? escrow : 0n;
+  if (escrow >= minimum) {
+    const verifiedFee = await openingFee(escrow);
+    if (escrow + verifiedFee > available) escrow = available - verifiedFee;
+    if (escrow >= minimum) return escrow;
+  }
+  return minimum + await openingFee(minimum) <= available ? minimum : 0n;
+}
+
+export function walletFloors(account, deposit) {
+  // Match the SDK's balance rules for the entry fee and the escrow transfer.
+  const free = BigInt(account.data.free.toString());
+  const locked = BigInt(account.data.frozen.toString()) - BigInt(account.data.reserved.toString());
+  const frozen = locked > 0n ? locked : 0n;
+  const ed = BigInt(deposit.toString());
+  const feeFloor = frozen > ed ? frozen : ed;
+  const escrowFloor = account.consumers.isZero() || account.providers.gtn(1) ? frozen : feeFloor;
+  return { free, feeFloor, escrowFloor };
+}
+
+export function describeEscrow(route, balance, minimum, escrow, fee) {
+  return { route, balance: String(balance), minimum: String(minimum), escrow: String(escrow), fee: String(fee) };
 }

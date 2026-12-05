@@ -71,3 +71,21 @@ test('RPC can recover an expired open without FLOP Scan and finds a finalized re
   channel = { isSome: false };
   assert.deepEqual(await observeMiner(api, 'head', { ...options, recovery }), { refunded: true, tx });
 });
+
+test('an absent journaled opening is released only after its era and finalized event scan', async () => {
+  let height = 63;
+  const api = {
+    rpc: { chain: {
+      getHeader: async () => ({ number: { toNumber: () => height } }),
+      getBlockHash: async block => block,
+    } },
+    query: {
+      computeChannel: { channels: { at: async () => ({ isSome: false }) } },
+      system: { events: { at: async () => [] } },
+    },
+  };
+  const options = { intent: { channelId }, nextBlock: 60, opening: { birth: 32, expires: 64 } };
+  assert.equal((await observeMiner(api, 'head', options)).waiting, true);
+  height = 65;
+  assert.deepEqual(await observeMiner(api, 'head', options), { unopened: true });
+});

@@ -20,7 +20,6 @@
     <section class="intro">
       <div>
         <h1>Automation</h1>
-        <p>Manage faucet claims and inference from your laptop or phone.</p>
       </div>
       <span class="badge good">FLOP testnet</span>
     </section>
@@ -28,12 +27,34 @@
       <button id="tab-console" type="button" aria-pressed="true">Console</button>
       <button id="tab-inference" type="button" aria-pressed="false">Inference</button>
       <button id="tab-accounts" type="button" aria-pressed="false" hidden>Accounts</button>
+      <button id="tab-phone" type="button" aria-pressed="false" hidden>Phone</button>
     </nav>
     <div id="console-view">
-    <div class="grid">
+    <section class="metrics" aria-labelledby="metrics-title">
+      <div class="heading-row">
+        <h2 id="metrics-title">Session statistics</h2>
+        <div class="switch" aria-label="Statistics period">
+          <button id="run-stats" type="button" aria-pressed="true">Current run</button>
+          <button id="total-stats" type="button" aria-pressed="false">Lifetime</button>
+        </div>
+      </div>
+      <div class="tiles" tabindex="0" aria-label="Session metrics">
+        <div class="card metric"><span>Wallet balance</span><strong id="wallet-balance">—</strong><small id="wallet-balance-status">Select a wallet</small></div>
+        <div class="card metric"><span>Testnet agent vouchers</span><strong id="voucher-balance">—</strong><small id="voucher-balance-status">Select a wallet</small></div>
+        <div class="card metric"><span>Finalized claims</span><strong id="claims">0</strong><small id="received">0 FLOP received</small></div>
+        <div class="card metric"><span>Inference sessions</span><strong id="inferences">0</strong><small id="progress-label">0 settled</small></div>
+        <div class="card metric"><span>Wallet FLOP spent</span><strong id="spent">0</strong><small id="budget-label">Settled inference</small></div>
+        <div class="card metric"><span>Gateway FLOP used</span><strong id="gateway-spent">0</strong><small>From the gateway allowance</small></div>
+        <div class="card metric"><span>Issues</span><strong id="issues">0</strong><small id="issue-label">No issues recorded</small></div>
+      </div>
+    </section>
       <section class="card runner" aria-labelledby="runner-title">
         <div class="section-top">
-          <div><h2 id="runner-title">Runner</h2><p>Run claims and wallet-funded inference independently or together.</p></div>
+          <h2 id="runner-title">Runner</h2>
+          <div class="runner-actions buttons">
+            <button id="start-both" class="primary" type="button" disabled>Start both</button>
+            <button id="stop-both" class="secondary" type="button" disabled>Stop both</button>
+          </div>
         </div>
         <p id="testnet-runtime" class="hint" role="status"></p>
         <div id="live-info">
@@ -60,37 +81,17 @@
           <section class="workflow-control" aria-labelledby="burner-inference-label">
             <div class="section-top"><h3 id="burner-inference-label">Wallet inference</h3><div class="status-controls"><span id="burner-inference-status" class="badge">Stopped</span><button id="burner-inference-info" class="secondary status-info" type="button" aria-label="Explain inference status" aria-haspopup="dialog" disabled>ⓘ</button></div></div>
             <p id="burner-inference-detail" class="hint" role="status"></p>
+            <p id="inference-quote" class="hint" hidden></p>
             <p id="burner-inference-next" class="hint"></p>
             <p id="last-paid-miner" class="hint"></p>
             <button id="toggle-inference" class="secondary" type="button" disabled>Start inference</button>
           </section>
-        </div>
-        <div class="runner-actions buttons">
-          <button id="start-both" class="primary" type="button" disabled>Start both</button>
-          <button id="stop-both" class="secondary" type="button" disabled>Stop both</button>
         </div>
         <div id="power-controls" hidden>
           <label id="power-option"><input id="keep-awake" type="checkbox"> Keep Windows awake while automation runs</label>
           <p id="power-status" class="hint" role="status"></p>
         </div>
       </section>
-      <section class="card phone" aria-labelledby="phone-title">
-        <div class="section-top">
-          <div><h2 id="phone-title">Phone controller</h2><p id="phone-status">Pair a phone from the laptop to control this runner.</p></div>
-          <span class="device-mark" aria-hidden="true"></span>
-        </div>
-        <div id="pair-actions" hidden>
-          <button class="secondary" id="pair" type="button">Create pairing QR</button>
-          <p class="hint">Connect both devices to the same Tailscale network, then scan the QR code with your phone’s camera.</p>
-          <div id="pair-result" hidden>
-            <img id="pair-qr" alt="Scan to pair your phone" width="192" height="192">
-            <input id="pair-url" type="text" readonly aria-label="One-time phone pairing link">
-            <button id="copy" type="button" class="secondary">Copy link</button>
-          </div>
-          <button id="forget" type="button" class="text-button">Disconnect paired phones</button>
-        </div>
-      </section>
-    </div>
     <section class="card progress" aria-labelledby="progress-title">
       <div class="section-top">
         <div><h2 id="progress-title">Run progress</h2><p>Testnet checks, claim confirmation and inference settlement.</p></div>
@@ -108,28 +109,28 @@
       <ol id="steps" aria-live="polite"></ol>
       <textarea id="diagnostics" rows="6" aria-label="Copyable diagnostics" readonly hidden></textarea>
     </section>
-    <section class="metrics" aria-labelledby="metrics-title">
-      <div class="heading-row">
-        <h2 id="metrics-title">Session statistics</h2>
-        <div class="switch" aria-label="Statistics period">
-          <button id="run-stats" type="button" aria-pressed="true">Current run</button>
-          <button id="total-stats" type="button" aria-pressed="false">Lifetime</button>
-        </div>
-      </div>
-      <div class="tiles">
-        <div class="card metric"><span>Wallet balance</span><strong id="wallet-balance">—</strong><small id="wallet-balance-status">Select a wallet</small></div>
-        <div class="card metric"><span>Testnet agent vouchers</span><strong id="voucher-balance">—</strong><small id="voucher-balance-status">Select a wallet</small></div>
-        <div class="card metric"><span>Finalized claims</span><strong id="claims">0</strong><small id="received">0 FLOP received</small></div>
-        <div class="card metric"><span>Inference sessions</span><strong id="inferences">0</strong><small id="progress-label">0 settled</small></div>
-        <div class="card metric"><span>Wallet FLOP spent</span><strong id="spent">0</strong><small id="budget-label">Settled inference</small></div>
-        <div class="card metric"><span>Gateway FLOP used</span><strong id="gateway-spent">0</strong><small>From the gateway allowance</small></div>
-        <div class="card metric"><span>Issues</span><strong id="issues">0</strong><small id="issue-label">No issues recorded</small></div>
-      </div>
-    </section>
     <section class="card activity" aria-labelledby="activity-title">
       <div class="section-top"><div><h2 id="activity-title">Activity</h2><p>Recent events on live testnet.</p></div></div>
       <ul id="events"></ul>
     </section>
+    </div>
+    <div id="phone-view" hidden>
+      <section class="card phone" aria-labelledby="phone-title">
+        <div class="section-top">
+          <div><h2 id="phone-title">Phone controller</h2><p id="phone-status">Pair a phone from the laptop to control this runner.</p></div>
+          <span class="device-mark" aria-hidden="true"></span>
+        </div>
+        <div id="pair-actions" hidden>
+          <button class="secondary" id="pair" type="button">Create pairing QR</button>
+          <p class="hint">Connect both devices to the same Tailscale network, then scan the QR code with your phone’s camera.</p>
+          <div id="pair-result" hidden>
+            <img id="pair-qr" alt="Scan to pair your phone" width="192" height="192">
+            <input id="pair-url" type="text" readonly aria-label="One-time phone pairing link">
+            <button id="copy" type="button" class="secondary">Copy link</button>
+          </div>
+          <button id="forget" type="button" class="text-button">Disconnect paired phones</button>
+        </div>
+      </section>
     </div>
     <div id="accounts-view" hidden>
       <div class="grid">

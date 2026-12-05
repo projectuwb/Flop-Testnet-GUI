@@ -472,5 +472,33 @@
         "qwen/qwen3-4b"
       ]
     ]
+  },
+  "woodfuturebj-boop": {
+    "source": "https://github.com/flop-labs/network/issues/1884#issuecomment-7413050673",
+    "reportedAt": "2026-12-04T13:33:26Z",
+    "minimum": null,
+    "terms": "Live signed offers publish the current minimum.",
+    "rows": [
+      [
+        "5Gx2uytKtjeYT7bLofs1LJCJZgHL5MPLpNJdLELEbFDeSXZn",
+        "https://m4.gpupark.xyz",
+        "qwen/qwen3-14b"
+      ],
+      [
+        "5GBQprVr96DcS4jjD2GtvXNSkCHJn7RX69AUqcJwWKG9ezeF",
+        "https://m1.gpupark.xyz",
+        "qwen/qwen3-8b"
+      ],
+      [
+        "5CDDawi7y348TyNhwZxzi8NaKt1xw8B8fAcGZT1K2QUMAKkG",
+        "https://m2.gpupark.xyz",
+        "qwen/qwen3-8b"
+      ],
+      [
+        "5Eyat11Hyra77gR8GL3CJ2dBbiC4VYT9kFr5S9uaPbXwTeH7",
+        "https://m3.gpupark.xyz",
+        "qwen/qwen3-8b"
+      ]
+    ]
   }
 }
