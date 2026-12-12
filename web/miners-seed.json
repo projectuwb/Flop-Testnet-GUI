@@ -510,6 +510,17 @@
       ["5HgwQRW1eib12vydoP3SUVdD8LFyGy1qs5gMpA5tphntjo4x", "https://m12-flop.quantnode.xyz", "qwen/qwen3-8b"]
     ]
   },
+  "sshamanov": {
+    "source": "https://github.com/flop-labs/network/issues/2162#issuecomment-7325845257",
+    "reportedAt": "2026-12-01T21:10:03Z",
+    "minimum": null,
+    "forceOpen": false,
+    "terms": "Published direct HTTPS endpoint. Use the live signed offer for the minimum and terms.",
+    "rows": [
+      ["5Eeo7nKcUPoZ8nEmTUL7uGbDijPud6M8zmJDp9YY8WQnZoq5", "https://m01-flop.quantnode.xyz:8443", "qwen/qwen3-8b"],
+      ["5Hh4nv6ZdkNcUaeZ1yfHJY1UM1cw7cgK4YYW8pxctGid9shr", "https://m08-flop.quantnode.xyz:8443", "qwen/qwen3-14b"]
+    ]
+  },
   "luckyinno": {
     "source": "https://github.com/flop-labs/network/issues/3387",
     "reportedAt": "2026-12-11T12:20:00Z",

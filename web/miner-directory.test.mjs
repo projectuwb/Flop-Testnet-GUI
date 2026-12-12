@@ -54,13 +54,27 @@ test('refresh reads paginated operator listings and uses newer minimums without 
     return new Response(published([operatorComment('TensorMesh update. Minimum escrow 0.01 FLOP per turn.', 'unrelated')]));
   });
   await updates.refresh();
-  assert.equal(fetched.length, 4);
+  assert.equal(fetched.length, 5);
   assert.ok(updates.checkedAt);
   assert.equal(updates.entries.length, new MinerDirectory().entries.length);
   assert.equal(updates.entries[0].minimum, 1.2);
   assert.equal(updates.candidateList(0.1).length, 0);
   assert.equal(updates.candidateList(1.2).filter(entry => entry.operator === 'TensorMesh').length,
     new MinerDirectory().entries.filter(entry => entry.operator === 'TensorMesh').length);
+});
+
+test('the community Tools listing admits the verified publisher port for signed inference only', () => {
+  const [first, second] = new MinerDirectory().entries.filter(entry => entry.forceOpen === false);
+  assert.equal(first.endpoint, 'https://m01-flop.quantnode.xyz:8443/');
+  assert.equal(second.endpoint, 'https://m08-flop.quantnode.xyz:8443/');
+  const comment = { ...operatorComment('Minimum is 0.5 FLOP per session.\n' +
+    `| ${first.miner} | ${first.endpoint} | ${first.model} |\n` +
+    `| ${second.miner} | https://m08-flop.quantnode.xyz:8444 | ${second.model} |`, 'sshamanov'),
+  url: 'https://github.com/flop-labs/network/issues/2162#issuecomment-2', createdAt: '2026-12-12T00:00:00Z' };
+  const entries = parseOperatorListings(published([comment]));
+  assert.equal(entries.find(entry => entry.miner === first.miner).source, comment.url);
+  assert.equal(entries.find(entry => entry.miner === second.miner).endpoint, second.endpoint);
+  assert.equal(minerCost(entries.find(entry => entry.miner === first.miner), 0.6), null);
 });
 
 test('route-specific terms take precedence and newer direct pricing replaces the Ambitious Labs listing', () => {
@@ -160,6 +174,30 @@ test('one signed session waits for an offer and stops after its first settlement
   assert.equal(inferenceRun.due, null);
   assert.equal(inferenceCeiling, 0.1);
   assert.equal(submitted, 1);
+});
+
+test('a discovered offer goes ahead of the directory rotation without changing the run limits', async t => {
+  const directory = new MinerDirectory(async () => new Response('', { status: 503 }));
+  const entry = directory.entries.find(candidate => candidate.label === 'm08-flop');
+  const sessionOffer = { offer: { minEscrow: 500000000000000000n } };
+  directory.signedCandidates = async maxEscrow => {
+    assert.equal(maxEscrow, 600000000000000000n);
+    return { candidates: [{ ...entry, sessionOffer }], offers: 1, unavailable: ['FLOP Mesh'], nextOffset: 0 };
+  };
+  const tried = [];
+  const runner = runnerFixture(t, { runInference: async (miner, _key, options) => {
+    tried.push(miner.label);
+    assert.equal(options.sessionOffer, sessionOffer);
+    assert.equal(options.via, 'offer');
+    assert.equal(options.cost, 0.6);
+    assert.equal(options.openingFeeCeiling, 0.05);
+    await options.prepare({ channelId: channel, miner: miner.miner, escrow: '600000000000000000' });
+    return { spent: 0.6, minerPaid: 0.51, tx: transaction };
+  } }, directory);
+  runner.startWorkflows('inference', { route: 'direct', singleSession: true, cost: 0.6, openingFeeCeiling: 0.05 });
+  await until(() => runner.view('live').inferenceRun.status === 'Completed');
+  assert.deepEqual(tried, ['m08-flop']);
+  assert.deepEqual(runner.view('live').inferenceRun.discovery, { offers: 1, matched: 1, unavailable: ['FLOP Mesh'] });
 });
 
 test('one signed session stops after a recovered refund even when restarted in continuous mode', async t => {

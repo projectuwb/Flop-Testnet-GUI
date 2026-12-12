@@ -500,6 +500,7 @@ el('copy-diagnostics').onclick = async () => {
   const vouchers = snapshot?.voucherBalance;
   const network = snapshot?.testnetRuntime;
   const openingPolicy = live?.options?.route === 'direct' ? live.options.openingPolicy : live?.openingPolicy;
+  const offerDiscovery = live?.inferenceRun.discovery;
   const report = [
     'FLOP Console · Testnet diagnostics',
     'Time: ' + new Date().toISOString(),
@@ -541,6 +542,9 @@ el('copy-diagnostics').onclick = async () => {
       (live.options.useWalletBalance ? 'maximum affordable escrow' : live.options.cost + ' FLOP ceiling per session') +
       (live.options.route === 'direct' ? ' · ' + live.options.selection : '')] : []),
     ...(live?.inferenceRun.quotes ?? []).map(quote => 'Inference quote · ' + formatQuote(quote)),
+    ...(offerDiscovery ? ['Signed offer feed: ' + offerDiscovery.offers + ' signed offers within escrow · ' +
+      offerDiscovery.matched + ' candidate miners with matched endpoints' + (offerDiscovery.unavailable.length
+        ? ' · unavailable sources ' + offerDiscovery.unavailable.join(', ') : '')] : []),
     ...(openingPolicy ? ['Opening policy · ' + (openingPolicy.signedOffersOnly ? 'Signed offers only' : 'Force-open allowed') +
       ' · ' + (openingPolicy.openingFeeCeiling == null ? 'No fee ceiling' : 'Fee ceiling ' + openingPolicy.openingFeeCeiling + ' test FLOP')] : []),
     ...(live?.gatewayPending ? ['Gateway recovery: saved receipt pending'] : []),

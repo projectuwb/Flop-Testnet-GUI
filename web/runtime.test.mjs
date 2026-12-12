@@ -106,13 +106,17 @@ test('a signed-offer open journals its exact channel and requires only the openi
   const tx = '0x' + 'a'.repeat(64);
   let free = 1000n;
   let openingFee = 130n;
+  let used = false;
+  let block = 32n;
   const events = [];
   const at = { query: { system: { account: async () => ({
     data: { free, frozen: 0n, reserved: 0n }, consumers: { isZero: () => true },
-  }) } }, call: { transactionPaymentApi: { queryInfo: async () => ({ partialFee: openingFee }) } },
+  }), number: async () => block }, computeChannel: { usedOfferNonces: async () => ({ isSome: used }) } },
+  call: { transactionPaymentApi: { queryInfo: async () => ({ partialFee: openingFee }) } },
   consts: { balances: { existentialDeposit: 10n } } };
   const options = {
     openingFeeCeiling: 0.000001,
+    singleSession: true,
     active: () => true,
     prepare: async (intent, block, opening) => {
       assert.equal(intent.channelId, '0x' + Buffer.from(sdk.computeChannel.channelIdV1(genesis, accountBytes(agent), accountBytes(miner), 1n)).toString('hex'));
@@ -129,9 +133,15 @@ test('a signed-offer open journals its exact channel and requires only the openi
   } };
   const submit = journaledOpening({ sdk, api: { genesisHash: { toU8a: () => genesis } },
     signer: { address: agent }, settings: { miner }, options, minimum: 550n, route: 'offer', submitter });
-  const args = [{ nonce: 1n }, null, null, null, null, 550n];
+  const args = [{ nonce: 1n, expiry: 40n }, null, null, null, null, 550n];
   await submit('computeChannel', 'openChannelWithProfiledOffer', args);
   assert.deepEqual(events, ['saved', 'sent']);
+  used = true;
+  await assert.rejects(submit('computeChannel', 'openChannelWithProfiledOffer', args), { code: 'MINER_OFFER_USED' });
+  used = false;
+  block = 40n;
+  await assert.rejects(submit('computeChannel', 'openChannelWithProfiledOffer', args), { code: 'MINER_OFFER_EXPIRED' });
+  block = 32n;
   free = 679n;
   await assert.rejects(submit('computeChannel', 'openChannelWithProfiledOffer', args), { code: 'INFERENCE_FEE_WAIT' });
   free = 2_000_000_000_000n;

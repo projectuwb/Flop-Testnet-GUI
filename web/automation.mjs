@@ -28,8 +28,8 @@ const TESTNET_STEPS = {
   finality: 'Claim confirmation', inference: 'Inference', receipt: 'Inference settlement',
 };
 const emptyRun = () => ({ active: false, busy: false, status: 'Stopped', steps: {} });
-const publicRun = ({ active, busy, status, issue, issueCode, due, checks, lastCheckStarted, lastCheckFinished, quotes }) =>
-  ({ active, busy, status, issue, issueCode, due, checks, lastCheckStarted, lastCheckFinished, quotes });
+const publicRun = ({ active, busy, status, issue, issueCode, due, checks, lastCheckStarted, lastCheckFinished, quotes, discovery }) =>
+  ({ active, busy, status, issue, issueCode, due, checks, lastCheckStarted, lastCheckFinished, quotes, discovery });
 const credentialId = key => createHash('sha256').update(key).digest('hex');
 const readBalance = createBalanceReader();
 
@@ -865,6 +865,7 @@ export class Automation {
       if (!run.options.useWalletBalance && entry?.minimum > run.options.cost) {
         throw new TestnetError('MINER_CAP_TOO_LOW', 'The selected miner’s force-open minimum exceeds the manual session ceiling.');
       }
+      if (entry?.forceOpen === false) return this.waitForSignedOffer(run);
       const force = await this.infer(run, claim, miner, cost);
       if (force === true || !run.active) return;
       if (force === 'fee limit' || offer === 'fee limit') return this.waitForOpeningFee(run);
@@ -918,6 +919,16 @@ export class Automation {
     run.status = 'Finding a miner';
     await this.miners.refresh();
     if (!run.active) return true;
+    const signedOnly = run.options.openingPolicy.signedOffersOnly;
+    const maxEscrow = run.options.useWalletBalance ? balance : flopRaw(ceiling);
+    let liveCandidates = [];
+    if (maxEscrow != null && maxEscrow > 0n) {
+      const { candidates, offers, unavailable, nextOffset } = await this.miners.signedCandidates(maxEscrow, this.address, run.discoveryOffset);
+      if (!run.active) return true;
+      liveCandidates = candidates;
+      run.discovery = { offers, matched: candidates.length, unavailable };
+      run.discoveryOffset = nextOffset;
+    }
     const ranked = () => this.miners.candidateList(ceiling, claim.provenMiners, claim.preferredMiner, this.address);
     const shortlist = () => ranked().filter(entry => balance === null || flopRaw(entry.minimum) < balance);
     await Promise.all(shortlist().slice(0, 3).map(entry => this.miners.chainStatus(entry)));
@@ -932,11 +943,19 @@ export class Automation {
       ? [...offerOnlyEntries.filter(entry => entry.minimum === null || entry.minimum <= ceiling),
         ...offerOnlyEntries.filter(entry => entry.minimum > ceiling)]
       : offerOnlyEntries;
-    const unseen = eligibleOffers.filter(entry => !candidates.some(current => current.miner === entry.miner));
+    const liveStart = liveCandidates.length ? (run.liveOfferCursor ?? 0) % liveCandidates.length : 0;
+    const live = [...liveCandidates.slice(liveStart), ...liveCandidates.slice(0, liveStart)].slice(0, 4);
+    run.liveOfferCursor = liveStart + live.length;
+    const alreadyListed = new Set([...live, ...candidates].map(entry => entry.miner));
+    const unseen = eligibleOffers.filter(entry => !alreadyListed.has(entry.miner));
+    if (signedOnly) unseen.sort((a, b) => Number(b.forceOpen === false) - Number(a.forceOpen === false));
     const next = unseen.length ? unseen[(run.offerCursor ?? 0) % unseen.length] : null;
     run.offerCursor = (run.offerCursor ?? 0) + 1;
-    const attempts = [...candidates, ...(next ? [next] : [])].map(entry => ({ entry, via: 'offer' }));
-    const signedOnly = run.options.openingPolicy.signedOffersOnly;
+    const liveMiners = new Set(live.map(entry => entry.miner));
+    const fallback = candidates.filter(entry => !liveMiners.has(entry.miner));
+    const rotated = next ? [next] : [];
+    const ordered = signedOnly || live.length ? [...live, ...rotated, ...fallback] : [...fallback, ...rotated];
+    const attempts = ordered.slice(0, 5).map(entry => ({ entry, via: 'offer' }));
     if (!signedOnly) attempts.push(...candidates.map(entry => ({ entry, via: 'force' })));
     let insufficient = !signedOnly && !entries.length && ranked().length > 0;
     let feeLimited = false;
@@ -1308,6 +1327,7 @@ export class Automation {
     const key = this.signingKey();
     const result = await this.upstream.runInference(miner, key, {
       cost, prompt, via, index: run.sessions, useWalletBalance: run.options.useWalletBalance,
+      sessionOffer: miner.sessionOffer,
       singleSession: run.options.singleSession,
       openingFeeCeiling: run.options.openingPolicy.openingFeeCeiling,
       waitForFunds: run.options.selection === 'auto' || !run.options.manual,
