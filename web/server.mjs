@@ -340,7 +340,7 @@ export function startDashboard() {
   const showDashboard = () => {
     console.log('FLOP Console is running. Keep this launcher window open. You can minimize it.');
     console.log('Open on this laptop: ' + desktopUrl);
-    openBrowser(desktopUrl);
+    if (process.env.FLOP_DASHBOARD_NO_OPEN !== '1') openBrowser(desktopUrl);
   };
   server.listen(port, '127.0.0.1', () => {
     void testnetRuntime.check();

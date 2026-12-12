@@ -43,6 +43,7 @@ test('the installed Windows CMD opens the real dashboard when GitHub cannot be r
     launcher = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'call', '"' + join(root, 'Open FLOP Console.cmd') + '"'], {
       cwd: dirname(root), windowsVerbatimArguments: true, windowsHide: true,
       env: { ...process.env, LOCALAPPDATA: appData, FLOP_DASHBOARD_HOME: wallet, FLOP_DASHBOARD_PORT: String(port),
+        FLOP_DASHBOARD_NO_OPEN: '1',
         HTTPS_PROXY: proxy, HTTP_PROXY: proxy, NO_PROXY: '127.0.0.1' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -61,10 +62,16 @@ test('the installed Windows CMD opens the real dashboard when GitHub cannot be r
     const response = await fetch(address, { signal: AbortSignal.timeout(5_000) });
     assert.match(await response.text(), /<title>FLOP Console<\/title>/);
   } finally {
-    if (launcher?.pid && launcher.exitCode === null) {
+    if (launcher?.pid && launcher.exitCode === null && launcher.signalCode === null) {
       const exited = once(launcher, 'exit');
-      spawnSync('taskkill.exe', ['/t', '/f', '/pid', String(launcher.pid)], { stdio: 'ignore', windowsHide: true });
-      await exited;
+      const cleanup = spawnSync('taskkill.exe', ['/t', '/f', '/pid', String(launcher.pid)], {
+        stdio: 'ignore', windowsHide: true, timeout: 5_000,
+      });
+      if (cleanup.status !== 0) launcher.kill();
+      await Promise.race([exited, pause(5_000, undefined, { ref: false })]);
+      launcher.stdout.destroy();
+      launcher.stderr.destroy();
+      launcher.unref();
     }
     await rm(temporary, { recursive: true, force: true, maxRetries: 3 });
   }

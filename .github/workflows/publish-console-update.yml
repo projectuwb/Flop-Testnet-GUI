@@ -20,13 +20,15 @@ concurrency:
 jobs:
   windows-launcher:
     runs-on: windows-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - run: npm --prefix web ci --ignore-scripts --no-audit --no-fund
-      - run: node --test web/updater.test.mjs web/windows-launcher.test.mjs
+      - run: node --test web/updater.test.mjs
+      - run: node --test web/windows-launcher.test.mjs
 
   publish:
     needs: windows-launcher
