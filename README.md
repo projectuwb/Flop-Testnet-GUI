@@ -42,7 +42,7 @@ The phone reaches the laptop through private Tailscale Serve on port 8443. Closi
 
 The GitHub workflow publishes tested changes from `flop-console-windows` to the updater feed on `flop-console-updates`. To publish a tested commit manually, run `node scripts/publish-console-update.mjs --publish` from the app branch. The updater package contains only the browser app and dependency manifest. Wallet backups and operational records stay on the laptop.
 
-If the dashboard shows **Disconnected** on the laptop, open **Open FLOP Console.cmd** and use the new tab. Leave the launcher window running. The awake setting saves while the dashboard is connected and takes effect during an active run.
+If the dashboard shows **Disconnected** on the laptop, open the **FLOP Console** shortcut and use the new tab. If the browser stays closed, paste the local address printed in the launcher into your browser. You can repair the shortcut by closing the running launcher and opening **Open FLOP Console.cmd** from a fresh Windows ZIP. Leave the launcher window running. The awake setting saves while the dashboard is connected and takes effect during an active run.
 
 **Wallet balance** reads the selected wallet’s free test FLOP from finalized testnet RPC data independently of the inference SDK’s signing support. It refreshes every minute while the dashboard is open, and after confirmed claims or wallet-funded inference. **Wallet FLOP spent** counts finalized inference settlement. Network fees are reflected in the wallet balance. **Gateway FLOP used** tracks manual gateway allowance spend.
 

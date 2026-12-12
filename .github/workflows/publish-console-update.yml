@@ -4,6 +4,7 @@ on:
   push:
     branches: [flop-console-windows]
     paths:
+      - 'Open FLOP Console.cmd'
       - 'web/**'
       - 'windows-updater.mjs'
       - 'scripts/publish-console-update.mjs'
@@ -24,7 +25,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node --test web/updater.test.mjs
+      - run: npm --prefix web ci --ignore-scripts --no-audit --no-fund
+      - run: node --test web/updater.test.mjs web/windows-launcher.test.mjs
 
   publish:
     needs: windows-launcher

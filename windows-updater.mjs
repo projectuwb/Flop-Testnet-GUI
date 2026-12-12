@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 
 const feed = 'https://raw.githubusercontent.com/projectuwb/Flop-Testnet-GUI/flop-console-updates/console.json';
+const updateTimeout = 8_000;
 const maxDownload = 2 * 1024 * 1024;
 const maxUnpacked = 5 * 1024 * 1024;
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -42,7 +43,7 @@ export function decodeRelease(text) {
 
 async function downloadRelease(fetcher = fetch) {
   const response = await fetcher(feed, { redirect: 'error', credentials: 'omit',
-    signal: AbortSignal.timeout(15_000), headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' } });
+    signal: AbortSignal.timeout(updateTimeout), headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' } });
   if (!response.ok) {
     await response.body?.cancel();
     throw new Error('GitHub returned HTTP ' + response.status + '.');
@@ -72,14 +73,18 @@ async function readJson(path) {
   }
 }
 
-async function saveState(root, state) {
+async function writeAtomically(root, file, contents) {
   const temporary = join(root, '.state-' + randomUUID());
   try {
-    await fs.writeFile(temporary, JSON.stringify(state), { flag: 'wx' });
-    await fs.rename(temporary, join(root, 'state.json'));
+    await fs.writeFile(temporary, contents, { flag: 'wx' });
+    await fs.rename(temporary, join(root, file));
   } finally {
     await fs.rm(temporary, { force: true });
   }
+}
+
+function saveState(root, state) {
+  return writeAtomically(root, 'state.json', JSON.stringify(state));
 }
 
 function versionDirectory(root, id) {
@@ -154,7 +159,10 @@ async function start(directory, onExit) {
   try {
     await new Promise((accept, reject) => {
       const timer = setTimeout(() => finish(new Error('The Console did not start in time.')), 30_000);
-      const onMessage = message => { if (message?.type === 'ready') finish(); };
+      const onMessage = message => {
+        if (message?.type === 'ready') finish();
+        if (message?.type === 'startup-error') finish(new Error(message.detail));
+      };
       const onError = error => finish(error);
       const onEarlyExit = () => finish(new Error('The Console closed before it was ready.'));
       function finish(error) {
@@ -171,7 +179,12 @@ async function start(directory, onExit) {
     });
   } catch (error) {
     if (child.connected) child.disconnect();
-    if (child.pid && child.exitCode === null && child.signalCode === null) await once(child, 'exit');
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      const ended = once(child, 'exit');
+      await Promise.race([ended, pause(2_000, undefined, { ref: false })]);
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await ended;
+    }
     throw error;
   }
   child.on('error', () => {});
@@ -182,7 +195,7 @@ async function start(directory, onExit) {
 async function makeShortcut(root) {
   if (process.platform !== 'win32') return;
   // The install path crosses into PowerShell through the environment, not through its script text.
-  const script = "$desktop = [Environment]::GetFolderPath('DesktopDirectory'); " +
+  const script = "$ErrorActionPreference = 'Stop'; $desktop = [Environment]::GetFolderPath('DesktopDirectory'); " +
     "if (!$desktop) { exit 1 }; $shell = New-Object -ComObject WScript.Shell; " +
     "$link = $shell.CreateShortcut((Join-Path $desktop 'FLOP Console.lnk')); " +
     "$link.TargetPath = Join-Path $env:FLOP_UPDATER_INSTALL 'Open FLOP Console.cmd'; " +
@@ -190,7 +203,9 @@ async function makeShortcut(root) {
   const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
     env: { ...process.env, FLOP_UPDATER_INSTALL: root }, stdio: 'ignore', windowsHide: true,
   });
-  const [status] = await once(child, 'exit');
+  const deadline = setTimeout(() => child.kill(), 10_000);
+  let status;
+  try { [status] = await once(child, 'exit'); } finally { clearTimeout(deadline); }
   if (status !== 0) throw new Error('Windows did not create the desktop shortcut.');
 }
 
@@ -249,6 +264,7 @@ export async function runUpdater({ root, source, pipe, fetcher = fetch, installS
     await once(server, 'listening');
   } catch (error) {
     if (error.code !== 'EADDRINUSE') throw error;
+    console.log('Asking the running FLOP Console to open…');
     await notifyOwner(pipe, tokenFile);
     return;
   }
@@ -293,6 +309,7 @@ export async function runUpdater({ root, source, pipe, fetcher = fetch, installS
     const { current, previous } = managedState;
     const installed = await readJson(join(versionDirectory(root, current), 'release.json'));
     let release;
+    console.log('Checking for updates (up to ' + updateTimeout / 1000 + ' seconds)…');
     try {
       release = await downloadRelease(fetcher);
       if (release.sequence <= installed.sequence) release = null;
@@ -322,6 +339,7 @@ export async function runUpdater({ root, source, pipe, fetcher = fetch, installS
       }
     }
     if (!runner) {
+      console.log('Starting the installed dashboard…');
       try {
         await startVersion(current);
       } catch (error) {
@@ -357,11 +375,14 @@ export async function runUpdater({ root, source, pipe, fetcher = fetch, installS
     managedState = await readJson(join(root, 'state.json'));
     if (!managedState) {
       await stageFiles(root, { id: 'bundled', sequence: 0, revision: 'bundled', files: await packagedFiles(source) });
-      for (const file of ['Open FLOP Console.cmd', 'windows-updater.mjs']) {
-        await fs.copyFile(join(source, file), join(root, file));
-      }
       await saveState(root, { current: 'bundled', previous: null });
       managedState = { current: 'bundled', previous: null };
+    }
+    if (source && resolve(source).toLowerCase() !== resolve(root).toLowerCase()) {
+      console.log('Installing the FLOP Console shortcut…');
+      for (const file of ['Open FLOP Console.cmd', 'windows-updater.mjs']) {
+        await writeAtomically(root, file, await fs.readFile(join(source, file)));
+      }
       await installShortcut(root).catch(() =>
         console.log('Open the installed launcher at ' + join(root, 'Open FLOP Console.cmd') + '.'));
     }

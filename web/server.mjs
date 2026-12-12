@@ -327,8 +327,8 @@ function openBrowser(url) {
   const [command, args] = process.platform === 'win32'
     ? ['rundll32.exe', ['url.dll,FileProtocolHandler', url]]
     : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
-  execFile(command, args, { windowsHide: true }, error => {
-    if (error) console.log('Open this address on the laptop:', url);
+  execFile(command, args, { windowsHide: true, timeout: 10_000 }, error => {
+    if (error) console.log('The browser did not open automatically. Use the local address above.');
   });
 }
 
@@ -339,6 +339,7 @@ export function startDashboard() {
   });
   const showDashboard = () => {
     console.log('FLOP Console is running. Keep this launcher window open. You can minimize it.');
+    console.log('Open on this laptop: ' + desktopUrl);
     openBrowser(desktopUrl);
   };
   server.listen(port, '127.0.0.1', () => {
@@ -348,8 +349,11 @@ export function startDashboard() {
     else showDashboard();
   });
   server.on('error', error => {
-    console.error(error.code === 'EADDRINUSE' ? 'The dashboard port is in use. Check for another running copy.' : error.message);
+    const detail = error.code === 'EADDRINUSE' ? 'The dashboard port is in use. Check for another running copy.' : error.message;
+    console.error(detail);
     process.exitCode = 1;
+    if (process.connected) process.send({ type: 'startup-error', detail });
+    void close();
   });
   const runtimeTimer = setInterval(() => void testnetRuntime.check(), 60_000);
   runtimeTimer.unref();

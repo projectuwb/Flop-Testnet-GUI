@@ -39,6 +39,7 @@ function linkTarget(app, path) {
 function installNodeModules(staging) {
   const npm = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
   if (!existsSync(npm)) throw new Error('Install Node.js LTS with npm from nodejs.org, then open FLOP Console again.');
+  console.log('Installing FLOP Console dependencies…');
   const install = spawnSync(process.execPath, [npm, 'ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], {
     cwd: staging, stdio: 'inherit', timeout: 5 * 60_000,
     env: { ...process.env, npm_config_cache: join(staging, '.npm-cache') },

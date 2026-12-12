@@ -97,8 +97,8 @@ test('a second click updates the running app, rolls back a failed start, and cle
   const bad = release(2, fileList(launcher('broken', true)));
   const next = release(3, fileList(launcher('second')));
   await writeFile(offer, JSON.stringify(good));
-  const owner = click();
-  const ownerExited = once(owner, 'exit');
+  let owner = click();
+  let ownerExited = once(owner, 'exit');
   t.after(async () => {
     owner.kill();
     await ownerExited;
@@ -118,5 +118,17 @@ test('a second click updates the running app, rolls back a failed start, and cle
   await until(async () => (await readdir(join(root, 'Versions'))).length === 2);
   const state = JSON.parse(await readFile(join(root, 'state.json'), 'utf8'));
   assert.deepEqual(state, { current: next.sha256, previous: good.sha256 });
+
+  owner.kill();
+  await ownerExited;
+  if (process.platform !== 'win32') await rm(pipe, { force: true });
+  await writeFile(join(source, 'windows-updater.mjs'), 'repaired launcher');
+  await rm(offer);
+  await writeFile(log, '');
+  owner = click();
+  ownerExited = once(owner, 'exit');
+  await until(async () => (await lines()).includes('second open'));
+  assert.equal(await readFile(join(root, 'windows-updater.mjs'), 'utf8'), 'repaired launcher');
+  assert.deepEqual(JSON.parse(await readFile(join(root, 'state.json'), 'utf8')), state);
   assert.equal(await readFile(wallet, 'utf8'), 'wallet-data-canary');
 });
