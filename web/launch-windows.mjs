@@ -40,11 +40,18 @@ function installNodeModules(staging) {
   const npm = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
   if (!existsSync(npm)) throw new Error('Install Node.js LTS with npm from nodejs.org, then open FLOP Console again.');
   const install = spawnSync(process.execPath, [npm, 'ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], {
-    cwd: staging, stdio: 'inherit',
+    cwd: staging, stdio: 'inherit', timeout: 5 * 60_000,
     env: { ...process.env, npm_config_cache: join(staging, '.npm-cache') },
   });
   if (install.error) throw install.error;
   if (install.status !== 0) throw new Error('The dependency install did not finish. Check the npm output, then open FLOP Console again.');
+}
+
+export function dependencyFolder(app, cache) {
+  const stamp = createHash('sha256')
+    .update(process.platform + ':' + process.arch + ':' + process.versions.node.split('.')[0] + '\n')
+    .update(readFileSync(join(app, 'package-lock.json'))).digest('hex');
+  return join(cache, DEPS_PREFIX + stamp);
 }
 
 export function prepareDependencies(app, cache, install = installNodeModules) {
@@ -56,10 +63,7 @@ export function prepareDependencies(app, cache, install = installNodeModules) {
     throw new Error('This app folder has an incomplete dependency install. Extract a clean copy of FLOP Console.');
   }
 
-  const stamp = createHash('sha256')
-    .update(process.platform + ':' + process.arch + ':' + process.versions.node.split('.')[0] + '\n')
-    .update(readFileSync(join(app, 'package-lock.json'))).digest('hex');
-  const stored = join(cache, DEPS_PREFIX + stamp);
+  const stored = dependencyFolder(app, cache);
   const shared = join(stored, 'node_modules');
   mkdirSync(cache, { recursive: true });
   if (!installed(shared)) {
@@ -96,12 +100,17 @@ export function prepareDependencies(app, cache, install = installNodeModules) {
   return stored;
 }
 
-function pruneOlderDependencies(cache, current) {
+export function pruneOlderDependencies(cache, keep = []) {
   for (const entry of readdirSync(cache, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !/^deps-v1-[a-f0-9]{64}$/.test(entry.name)) continue;
+    if (!entry.isDirectory()) continue;
     const path = join(cache, entry.name);
-    if (path === current) continue;
+    if (keep.includes(path)) continue;
     try {
+      if (/^\.install-[a-z0-9]{6}$/i.test(entry.name)) {
+        if (Date.now() - lstatSync(path).mtimeMs > 24 * 60 * 60_000) rmSync(path, { recursive: true, force: true });
+        continue;
+      }
+      if (!/^deps-v1-[a-f0-9]{64}$/.test(entry.name)) continue;
       // Give a second launcher time to finish loading and detect the active server.
       if (Date.now() - lstatSync(path).mtimeMs < 60_000) continue;
       rmSync(path, { recursive: true, force: true });
@@ -118,9 +127,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     const app = dirname(fileURLToPath(import.meta.url));
     const stored = prepareDependencies(app, cache);
     const { startDashboard } = await import('./server.mjs');
-    const server = startDashboard();
-    if (stored && !process.env.FLOP_DASHBOARD_PORT) {
-      server.once('listening', () => pruneOlderDependencies(cache, stored));
+    if (!process.argv.includes('--prepare-update')) {
+      const server = startDashboard();
+      if (stored && !process.send && !process.env.FLOP_DASHBOARD_PORT) {
+        server.once('listening', () => pruneOlderDependencies(cache, [stored]));
+      }
     }
   } catch (error) {
     console.error('FLOP Console: ' + error.message);

@@ -337,13 +337,15 @@ export function startDashboard() {
   const { server, desktopUrl, automation, testnetRuntime } = createDashboard({
     port, directory: process.env.FLOP_DASHBOARD_HOME,
   });
+  const showDashboard = () => {
+    console.log('FLOP Console is running. Keep this launcher window open. You can minimize it.');
+    openBrowser(desktopUrl);
+  };
   server.listen(port, '127.0.0.1', () => {
     void testnetRuntime.check();
-    if (process.argv.includes('--no-open')) console.log(desktopUrl);
-    else {
-      console.log('FLOP Console is running. Keep this launcher window open. You can minimize it.');
-      openBrowser(desktopUrl);
-    }
+    if (process.send) process.send({ type: 'ready' });
+    else if (process.argv.includes('--no-open')) console.log(desktopUrl);
+    else showDashboard();
   });
   server.on('error', error => {
     console.error(error.code === 'EADDRINUSE' ? 'The dashboard port is in use. Check for another running copy.' : error.message);
@@ -352,12 +354,24 @@ export function startDashboard() {
   const runtimeTimer = setInterval(() => void testnetRuntime.check(), 60_000);
   runtimeTimer.unref();
   server.on('close', () => clearInterval(runtimeTimer));
-  for (const signal of ['SIGINT', 'SIGTERM']) {
-    process.on(signal, () => {
-      automation.stop('live');
-      server.close();
+  let closing = false;
+  const close = async () => {
+    if (closing) return;
+    closing = true;
+    automation.stop('live');
+    const closed = new Promise(resolve => server.close(resolve));
+    while (automation.running) await new Promise(resolve => setTimeout(resolve, 250));
+    await closed;
+    if (process.connected) process.disconnect();
+  };
+  if (process.send) {
+    process.on('message', message => {
+      if (message?.type === 'open' && !closing) showDashboard();
+      if (message?.type === 'stop') void close();
     });
+    process.on('disconnect', () => void close());
   }
+  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => void close());
   return server;
 }
 

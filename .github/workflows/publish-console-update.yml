@@ -1,0 +1,44 @@
+name: Publish FLOP Console update
+
+on:
+  push:
+    branches: [flop-console-windows]
+    paths:
+      - 'web/**'
+      - 'windows-updater.mjs'
+      - 'scripts/publish-console-update.mjs'
+      - '.github/workflows/publish-console-update.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: flop-console-update
+  cancel-in-progress: false
+
+jobs:
+  windows-launcher:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test web/updater.test.mjs
+
+  publish:
+    needs: windows-launcher
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm --prefix web ci --ignore-scripts --no-audit --no-fund
+      - run: npm --prefix web test
+      - run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          node scripts/publish-console-update.mjs --publish
