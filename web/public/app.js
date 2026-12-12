@@ -537,6 +537,7 @@ el('copy-diagnostics').onclick = async () => {
     ...(live ? ['Current run totals: ' + live.stats.received + ' FLOP claimed · ' + live.stats.inferences +
       ' settled inference sessions · ' + live.stats.spent + ' FLOP spent from selected wallet · ' + (live.stats.gatewaySpent ?? 0) + ' gateway FLOP used'] : []),
     ...(live?.options ? ['Inference settings: ' + routeLabels[live.options.route] + ' · ' +
+      (live.options.singleSession ? 'one signed session · ' : '') +
       (live.options.useWalletBalance ? 'maximum affordable escrow' : live.options.cost + ' FLOP ceiling per session') +
       (live.options.route === 'direct' ? ' · ' + live.options.selection : '')] : []),
     ...(live?.inferenceRun.quotes ?? []).map(quote => 'Inference quote · ' + formatQuote(quote)),
@@ -856,7 +857,17 @@ el('miner-settings').onsubmit = event => {
 
 let workflowToStart;
 function explainStartMode() {
-  text('start-opening-hint', el('start-opening-mode').value === 'signed'
+  const single = el('start-session-mode').value === 'single';
+  show('start-opening-mode-label', !single);
+  el('start-opening-mode').disabled = single;
+  for (const field of ['escrow', 'fee']) {
+    show('start-' + field + '-label', single);
+    el('start-' + field).disabled = !single;
+  }
+  show('start-opening-fee', !single);
+  text('start-opening-hint', single
+    ? 'Wait for a signed offer, then stop inference after the session is resolved. Recovery fees are separate.'
+    : el('start-opening-mode').value === 'signed'
     ? 'Wait for a signed miner offer that fits your wallet.'
     : 'If no signed offer fits, the runner can pay to open a channel before the miner accepts.');
 }
@@ -885,13 +896,16 @@ function startWorkflow(target) {
 }
 
 el('start-opening-mode').onchange = explainStartMode;
+el('start-session-mode').onchange = explainStartMode;
 el('cancel-workflow-start').onclick = () => el('start-dialog').close();
 el('start-form').onsubmit = event => {
   event.preventDefault();
   const target = workflowToStart;
   const openingMode = el('start-opening-mode').value;
+  const singleSession = el('start-session-mode').value === 'single'
+    ? { escrow: el('start-escrow').valueAsNumber, openingFeeCeiling: el('start-fee').valueAsNumber } : undefined;
   el('start-dialog').close();
-  void act(() => api('start', { target, openingMode }))();
+  void act(() => api('start', { target, openingMode, singleSession }))();
 };
 
 function toggleWorkflow(target, active) {

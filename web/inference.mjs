@@ -9,6 +9,7 @@ const offerSources = new Map([
   ['Ambitious Labs', 'https://ambitiouslabs.duckdns.org'],
   ['GPUPark', 'https://gpupark.xyz'],
   ['FLOP Mesh', 'https://flopmesh.com'],
+  ['Bitscale.vc', 'https://hayesfloptribe.com'],
 ]);
 const prompts = [
   'Explain how to verify a downloaded file with a checksum in three sentences.',
@@ -73,6 +74,10 @@ export function journaledOpening({ sdk, api, signer, settings, options, minimum,
       channelId: '0x' + Buffer.from(channelId).toString('hex'), nonce: String(nonce), escrow: String(escrow),
     };
     const prepared = await submitter.prepare(pallet, method, args, async (at, bytes) => {
+      if (options.singleSession && route === 'offer' &&
+          (await at.query.computeChannel.usedOfferNonces(settings.miner, nonce)).isSome) {
+        throw new TestnetError('MINER_OFFER_USED', 'Another buyer used this signed offer before submission.');
+      }
       const [account, quote] = await Promise.all([
         at.query.system.account(signer.address), at.call.transactionPaymentApi.queryInfo(bytes, bytes.length),
       ]);
@@ -102,14 +107,48 @@ export function journaledOpening({ sdk, api, signer, settings, options, minimum,
   };
 }
 
-async function chooseOffer(sdk, api, identity, settings, budget) {
+async function requestMinerOffer({ computeChannel }, api, identity, settings, budget, checkEndpoint) {
+  await checkEndpoint?.(settings.endpoint);
+  const url = new URL('./compute-channel/offer-row.js', import.meta.resolve('@flop-labs/sdk'));
+  const { cappedOfferText, offerFromRow } = await import(url);
+  try {
+    const response = await fetch(settings.endpoint.replace(/\/$/, '') + '/session/offer', {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return null;
+    }
+    const body = await cappedOfferText(response, 32_768);
+    if (!body) return null;
+    const signed = offerFromRow(JSON.parse(body));
+    const { offer, minerSignature } = signed;
+    const head = await api.rpc.chain.getFinalizedHead();
+    const [at, header] = await Promise.all([api.at(head), api.rpc.chain.getHeader(head)]);
+    const miner = accountBytes(settings.miner);
+    if (offer.forward || offer.feeProfile !== await computeChannel.newSessionOfferFeeProfile(at) ||
+        !miner.equals(accountBytes(offer.miner)) || !Buffer.from(identity.modelHash).equals(offer.modelHash) ||
+        offer.precision !== identity.precision || offer.minEscrow > budget || offer.maxTurns < 1 ||
+        offer.maxTurns > Number(at.consts.computeChannel.maxSettlementTurns.toString()) ||
+        offer.maxDuration <= 0n || offer.expiry <= BigInt(header.number.toString())) return null;
+    await computeChannel.ready();
+    if (!computeChannel.verify(miner, computeChannel.sessionOfferMessage(api.genesisHash.toU8a(), offer), minerSignature)) return null;
+    const used = await at.query.computeChannel.usedOfferNonces(settings.miner, offer.nonce);
+    return used.isSome === false ? signed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function chooseOffer(sdk, api, identity, settings, budget, checkEndpoint) {
   const operator = offerSources.get(settings.operator);
   const sources = operator ? [mailbox, operator] : [mailbox];
   const results = await Promise.allSettled(sources.map(indexerUrl => sdk.listDirectSessionOffers({
     api, indexerUrl, miner: settings.miner, modelHash: identity.modelHash, precision: identity.precision, maxFlop: budget,
   })));
-  return results.flatMap(result => result.status === 'fulfilled' ? result.value.offers : [])
+  const offer = results.flatMap(result => result.status === 'fulfilled' ? result.value.offers : [])
     .sort((a, b) => a.offer.minEscrow < b.offer.minEscrow ? -1 : a.offer.minEscrow > b.offer.minEscrow ? 1 : 0)[0];
+  return offer ?? requestMinerOffer(sdk, api, identity, settings, budget, checkEndpoint);
 }
 
 export async function loadBurnerSigner(key) {
@@ -153,7 +192,7 @@ export async function runInference(settings, key, options) {
       ...(route === 'force' ? { maxDurationSeconds: 1200 } : {}) };
     const runtime = await directRuntime(config);
     const identity = await runtime.resolveIdentity();
-    const offer = route === 'offer' ? await chooseOffer(sdk, api, identity, settings, budget) : null;
+    const offer = route === 'offer' ? await chooseOffer(sdk, api, identity, settings, budget, options.checkEndpoint) : null;
     if (route === 'offer' && !offer) return { noOffer: true };
     const minimum = offer ? offer.offer.minEscrow : settings.minimum == null ? 1n : flopRaw(settings.minimum);
     const tx = api.tx.computeChannel;
@@ -181,6 +220,17 @@ export async function runInference(settings, key, options) {
     if (!options.active()) return null;
     await options.checkEndpoint?.(settings.endpoint);
     await probeMiner(settings);
+    if (offer && options.singleSession) {
+      try {
+        await computeChannel.ready();
+        await computeChannel.fetchProvenSessionInfo(settings.endpoint, {
+          genesisHash: api.genesisHash.toU8a(), account: accountBytes(settings.miner), minerAddress: settings.miner,
+          enclaveKey: offer.offer.enclaveKey, modelIdentity: identity,
+        }, fetch, AbortSignal.timeout(8000));
+      } catch {
+        throw new TestnetError('MINER_UNREACHABLE', 'The miner could not prove it was ready for this signed offer.');
+      }
+    }
     options.onReachable?.();
     if (!options.active()) return null;
     const submitter = new computeChannel.FlopChainSubmitter(api, signer, true);
@@ -208,6 +258,7 @@ export async function runInference(settings, key, options) {
     const openingError = error.cause?.code ? error.cause : error;
     if (openingError.code === 'INFERENCE_OPENING_FEE_LIMIT') return { feeLimited: true };
     if (openingError.code === 'INFERENCE_FEE_WAIT') return { needsFunds: true };
+    if (openingError.code === 'MINER_OFFER_USED') return { noOffer: true };
     if (openingError.code === 'MINER_OPEN_REJECTED') throw openingError;
     const diagnostics = getDirectSessionDiagnostics(error);
     if (!diagnostics) {

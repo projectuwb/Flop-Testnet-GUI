@@ -593,7 +593,8 @@ export class Automation {
       claimRun: publicRun(claimRun),
       inferenceRun: publicRun(inferenceRun),
       options: options && { cap: options.cap, cost: options.cost, budget: options.budget, route: options.route, manual: options.manual,
-        drain: options.drain, selection: options.selection, useWalletBalance: options.useWalletBalance, openingPolicy: options.openingPolicy },
+        drain: options.drain, selection: options.selection, useWalletBalance: options.useWalletBalance,
+        singleSession: options.singleSession, openingPolicy: options.openingPolicy },
       total, events, wallet, canSignLocally: this.canSignLocally,
       latestInference: lastInference && lastInference.address === wallet?.address ? lastInference : null,
       lastFaucetCheck, lastClaimCheck,
@@ -645,7 +646,7 @@ export class Automation {
       this.schedule('live', 0);
     }
     if (startInference) {
-      if (!settings.resume && !settings.useWalletBalance) this.db.live.inferenceCeiling = settings.cost;
+      if (!settings.resume && !settings.useWalletBalance && !settings.singleSession) this.db.live.inferenceCeiling = settings.cost;
       Object.assign(inferenceRun, emptyRun(), { active: true, status: 'Starting', started: Date.now(),
         sessions: 0, gatewayChecks: 0, reservedMicros: 0, issue: null, issueCode: null, inferenceStartedAt: null,
         checks: 0, lastCheckStarted: null, lastCheckFinished: null, quotes: [], options: settings });
@@ -661,6 +662,7 @@ export class Automation {
   inferenceOptions(options) {
     const manual = options.manual === true;
     const resume = options.resume === true;
+    const singleSession = options.singleSession === true;
     const drain = options.drain === true && !manual;
     const route = options.route ?? (this.db.live.inference ? 'direct' : 'gateway');
     const useWalletBalance = route === 'direct' && drain && options.useWalletBalance === true;
@@ -691,7 +693,13 @@ export class Automation {
       if (!['prefer', 'signed'].includes(options.openingMode)) throw new Error('Choose an opening mode.');
       openingPolicy.signedOffersOnly = options.openingMode === 'signed';
     }
-    return { cap, cost, budget, costMicros, budgetMicros, route, manual, resume, drain, selection, useWalletBalance,
+    if (singleSession) {
+      const fee = flopMicros(options.openingFeeCeiling);
+      if (!Number.isSafeInteger(fee) || fee < 0) throw new Error('Enter a nonnegative opening-fee ceiling.');
+      openingPolicy.signedOffersOnly = true;
+      openingPolicy.openingFeeCeiling = fee / MICROS_PER_FLOP;
+    }
+    return { cap, cost, budget, costMicros, budgetMicros, route, manual, resume, drain, selection, useWalletBalance, singleSession,
       openingPolicy, prompt: options.prompt };
   }
 
@@ -752,6 +760,10 @@ export class Automation {
         this.report('inference', 'waiting', description, error.code);
         if (firstReport) this.record('live', 'error', description);
         this.schedule('inference', RETRY_STATUS_MAX);
+        return;
+      }
+      if (mode === 'inference' && run.active && !run.options.manual && error.code === 'FEE_MULTIPLIER_EXCEEDED' && !this.claim.inference) {
+        this.waitForOpening(run, 'Waiting for lower fees', error.code, description);
         return;
       }
       if (mode === 'inference' && run.active && !run.options.manual && run.options.route === 'direct' &&
@@ -861,7 +873,7 @@ export class Automation {
   }
 
   waitForInferenceFunds(run) {
-    if (!this.runs.live.active) {
+    if (!this.runs.live.active && !run.options.singleSession) {
       this.stopWorkflow('inference', 'Balance too low');
       return;
     }
@@ -915,7 +927,11 @@ export class Automation {
     const alternative = candidates.includes(lowest) ? entries[3] : lowest;
     if (alternative) candidates.push(alternative);
     // Rotate untried listings across checks while keeping the last paid miner preferred.
-    const eligibleOffers = this.miners.candidateList(Infinity, claim.provenMiners, claim.preferredMiner, this.address, true);
+    const offerOnlyEntries = this.miners.candidateList(Infinity, claim.provenMiners, claim.preferredMiner, this.address, true);
+    const eligibleOffers = run.options.singleSession
+      ? [...offerOnlyEntries.filter(entry => entry.minimum === null || entry.minimum <= ceiling),
+        ...offerOnlyEntries.filter(entry => entry.minimum > ceiling)]
+      : offerOnlyEntries;
     const unseen = eligibleOffers.filter(entry => !candidates.some(current => current.miner === entry.miner));
     const next = unseen.length ? unseen[(run.offerCursor ?? 0) % unseen.length] : null;
     run.offerCursor = (run.offerCursor ?? 0) + 1;
@@ -940,6 +956,7 @@ export class Automation {
         if (result === false) insufficient = true;
         if (result === 'fee limit') feeLimited = true;
       } catch (error) {
+        if (run.options.singleSession && (error.refunded || error.code === 'MINER_OPEN_REJECTED')) throw error;
         const minerFailure = /^MINER_(UNREACHABLE|UNCALIBRATED|MODEL_UNVERIFIED|OPEN_REJECTED|HTTP_\d+)$/.test(error.code ?? '');
         if (error.refunded && claim.inference) {
           delete claim.inference;
@@ -991,6 +1008,7 @@ export class Automation {
 
   async reconcileMiner(run, claim) {
     const pending = claim.inference;
+    const singleSession = pending.singleSession || run.options.singleSession;
     run.status = 'Checking miner settlement';
     const last = this.db.live.lastInference;
     if (!run.inferenceStartedAt && last?.channel === pending.intent.channelId && last.address === this.address) run.inferenceStartedAt = last.startedAt;
@@ -1039,7 +1057,7 @@ export class Automation {
       this.report('receipt', 'done', message);
       this.traceInference(run, 'Refunded', message, { tx: result.tx });
       this.record('live', 'info', message, undefined, result.tx);
-      if (run.options.selection === 'pinned') {
+      if (run.options.selection === 'pinned' || singleSession) {
         throw new TestnetError('MINER_REFUNDED', 'The saved channel was refunded. Check the miner before spending again.');
       }
       this.schedule('inference', 0);
@@ -1048,10 +1066,13 @@ export class Automation {
     if (result.unopened) {
       this.clearFailedOpen(claim, pending.intent);
       this.record('live', 'info', 'The opening transaction expired without an on-chain channel.');
+      if (singleSession) {
+        throw new TestnetError('MINER_OPEN_EXPIRED', 'The single session ended without opening a channel.');
+      }
       this.schedule('inference', 0);
       return;
     }
-    this.finishMiner(run, claim, miner, result, !!pending.verified);
+    this.finishMiner(run, claim, miner, result, !!pending.verified, singleSession);
   }
 
   async liveStep(run) {
@@ -1123,7 +1144,8 @@ export class Automation {
     }
     if (!claim.request) {
       const nonce = String(Math.max(Date.now(), Number(claim.lastNonce ?? 0) + 1));
-      claim.request = { address: this.address, nonce, grant: availability.grant, cooldown: availability.cooldown };
+      claim.request = { address: this.address, nonce, grant: availability.grant, cooldown: availability.cooldown,
+        asyncClaims: availability.asyncClaims === true };
       claim.lastNonce = nonce;
       this.save();
     }
@@ -1151,7 +1173,8 @@ export class Automation {
     run.lastClaimCheck = Date.now();
     const result = await this.upstream.submitClaim(request);
     if (result.tx) request.tx = result.tx;
-    if (result.stage === 'busy' && !request.tx) {
+    if (result.receipt) request.receipt = result.receipt;
+    if ((result.stage === 'busy' || result.stage === 'unpaid') && !request.tx) {
       const wasBusy = claim.condition?.code === result.code;
       delete claim.request;
       claim.next = Date.now() + result.delay;
@@ -1196,7 +1219,8 @@ export class Automation {
       } else {
         this.save();
       }
-      const interval = run.pendingChecks >= FINALITY_CHECK_LIMIT ? RETRY_STATUS_MAX : RETRY_PENDING;
+      const interval = request.receipt || result.code === 'faucet_busy' ? result.delay ?? RETRY_PENDING
+        : run.pendingChecks >= FINALITY_CHECK_LIMIT ? RETRY_STATUS_MAX : RETRY_PENDING;
       this.schedule('live', Math.max(interval, result.delay ?? 0));
       return;
     }
@@ -1284,6 +1308,7 @@ export class Automation {
     const key = this.signingKey();
     const result = await this.upstream.runInference(miner, key, {
       cost, prompt, via, index: run.sessions, useWalletBalance: run.options.useWalletBalance,
+      singleSession: run.options.singleSession,
       openingFeeCeiling: run.options.openingPolicy.openingFeeCeiling,
       waitForFunds: run.options.selection === 'auto' || !run.options.manual,
       checkEndpoint: miner.operator ? this.upstream.checkPublicMinerHost : undefined,
@@ -1296,7 +1321,8 @@ export class Automation {
       prepare: async (intent, block, opening) => {
         if (!run.active) throw new Error('The runner stopped before escrow was submitted.');
         const grantBeforeOpen = claim.grantRemaining ?? 0;
-        claim.inference = { intent, nextBlock: block, opening, grantBeforeOpen };
+        claim.inference = { intent, nextBlock: block, opening, grantBeforeOpen,
+          ...(run.options.singleSession ? { singleSession: true } : {}) };
         const escrow = intent.escrow == null ? cost : Number(intent.escrow) / 1e18;
         claim.grantRemaining = Math.max(0, (claim.grantRemaining ?? 0) - escrow);
         run.reservedMicros += Math.ceil(escrow * MICROS_PER_FLOP);
@@ -1338,7 +1364,7 @@ export class Automation {
     return true;
   }
 
-  finishMiner(run, claim, miner, result, verified) {
+  finishMiner(run, claim, miner, result, verified, singleSession = run.options.singleSession) {
     delete claim.inference;
     run.issue = null;
     run.issueCode = null;
@@ -1364,7 +1390,7 @@ export class Automation {
       if (verified) s.inferences++;
       s.spent += result.spent;
     }, result.tx);
-    if (run.options.manual && run.active) this.stopWorkflow('inference', 'Completed');
+    if ((run.options.manual || singleSession) && run.active) this.stopWorkflow('inference', 'Completed');
     else {
       run.inferenceStartedAt = null;
       this.schedule('inference', 5000);

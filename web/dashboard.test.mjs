@@ -25,6 +25,38 @@ function fixture(t, upstream, gateway) {
   return { directory, runner };
 }
 
+test('asynchronous faucet claims keep the receipt across a restart and poll without another POST', async t => {
+  const receipt = '0x' + 'e'.repeat(32);
+  const seen = [];
+  const upstream = {
+    preflight: async () => ({ grant: 1, asyncClaims: true }),
+    submitClaim: request => submitClaim(request, async (url, options) => {
+      seen.push(options.method);
+      if (options.method === 'POST') {
+        assert.equal(url.endsWith(CLAIM_PATH), true);
+        assert.equal(JSON.parse(options.body).async, true);
+        return Response.json({ success: false, status: 'pending', receipt },
+          { status: 202, headers: { 'Retry-After': '3' } });
+      }
+      assert.equal(url.endsWith(CLAIM_PATH + '/status'), true);
+      assert.equal(options.headers.Authorization, 'Bearer ' + receipt);
+      assert.equal(options.body, undefined);
+      return Response.json({ success: true, status: 'finalized', amount: 1, txHash: TX });
+    }),
+  };
+  const { directory, runner } = fixture(t, upstream);
+  runner.createBurner();
+  runner.startWorkflows('claims');
+  await until(() => runner.view('live').claimRun.issueCode === 'FAUCET_RECEIPT_PENDING');
+  assert.ok(!JSON.stringify(runner.view('live')).includes(receipt));
+  runner.stop('live');
+  const restored = new Automation(directory, upstream);
+  t.after(() => restored.stop('live'));
+  restored.startWorkflows('claims');
+  await until(() => restored.view('live').total.received === 1);
+  assert.deepEqual(seen, ['POST', 'GET']);
+});
+
 async function until(predicate) {
   for (let i = 0; i < 200; i++) {
     const result = predicate();

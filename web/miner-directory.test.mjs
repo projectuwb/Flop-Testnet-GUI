@@ -22,7 +22,7 @@ function operatorComment(body, login = 'frederik-maker') {
 
 test('refresh adds known operator rows and ignores unrelated accounts and endpoints', async () => {
   const directory = new MinerDirectory();
-  assert.equal(directory.entries.length, 92);
+  const bundledCount = directory.entries.length;
   const [first, second] = directory.entries;
   const row = entry => `| \`${entry.miner}\` | \`${entry.endpoint}\` | ${entry.model} |`;
   const fromOperator = operatorComment('Open for direct sessions. The minimum is now 0.03 FLOP per turn.\n' +
@@ -35,14 +35,14 @@ test('refresh adds known operator rows and ignores unrelated accounts and endpoi
   assert.equal(parsed[2].minimum, 0.9);
   const fromNetwork = new MinerDirectory(async () => new Response(data));
   await fromNetwork.refresh(true);
-  assert.equal(fromNetwork.entries.length, 92);
+  assert.equal(fromNetwork.entries.length, bundledCount);
   assert.ok(fromNetwork.checkedAt);
   assert.equal(minerCost(fromNetwork.entries[0], 0.02), null);
   assert.equal(minerCost(fromNetwork.entries[0], 0.1), 0.1);
   assert.equal(minerCost({ minimum: null }, 0.1), null);
   const offline = new MinerDirectory(async () => new Response('', { status: 503 }));
   await offline.refresh();
-  assert.equal(offline.entries.length, 92);
+  assert.equal(offline.entries.length, bundledCount);
   assert.match(offline.issue, /Using the last loaded list/);
 });
 
@@ -56,10 +56,11 @@ test('refresh reads paginated operator listings and uses newer minimums without 
   await updates.refresh();
   assert.equal(fetched.length, 4);
   assert.ok(updates.checkedAt);
-  assert.equal(updates.entries.length, 92);
+  assert.equal(updates.entries.length, new MinerDirectory().entries.length);
   assert.equal(updates.entries[0].minimum, 1.2);
   assert.equal(updates.candidateList(0.1).length, 0);
-  assert.equal(updates.candidateList(1.2).length, 41);
+  assert.equal(updates.candidateList(1.2).filter(entry => entry.operator === 'TensorMesh').length,
+    new MinerDirectory().entries.filter(entry => entry.operator === 'TensorMesh').length);
 });
 
 test('route-specific terms take precedence and newer direct pricing replaces the Ambitious Labs listing', () => {
@@ -135,6 +136,52 @@ test('automatic mode rotates after a pre-submission failure and reuses the paid 
   assert.equal(runner.view('live').latestInference.minerLabel, 'edge-02');
   await runner.step('inference');
   assert.deepEqual(tried.at(-1), ['edge-02', 0.015]);
+});
+
+test('one signed session waits for an offer and stops after its first settlement', async t => {
+  let ready = false;
+  let submitted = 0;
+  const runner = runnerFixture(t, { runInference: async (miner, _key, options) => {
+    assert.equal(options.via, 'offer');
+    assert.equal(options.cost, 0.6);
+    assert.equal(options.openingFeeCeiling, 0.05);
+    assert.equal(options.useWalletBalance, false);
+    if (!ready) return { noOffer: true };
+    submitted++;
+    await options.prepare({ channelId: channel, miner: miner.miner, escrow: '600000000000000000' });
+    return { spent: 0.6, minerPaid: 0.51, tx: transaction };
+  } });
+  runner.startWorkflows('inference', { route: 'direct', singleSession: true, cost: 0.6, openingFeeCeiling: 0.05 });
+  await until(() => runner.view('live').inferenceRun.status === 'Waiting for a signed offer');
+  ready = true;
+  await runner.step('inference');
+  const { inferenceRun, inferenceCeiling } = runner.view('live');
+  assert.equal(inferenceRun.status, 'Completed');
+  assert.equal(inferenceRun.due, null);
+  assert.equal(inferenceCeiling, 0.1);
+  assert.equal(submitted, 1);
+});
+
+test('one signed session stops after a recovered refund even when restarted in continuous mode', async t => {
+  let attempts = 0;
+  const upstream = {
+    runInference: async (miner, _key, { prepare }) => {
+      attempts++;
+      await prepare({ channelId: channel, miner: miner.miner, escrow: '600000000000000000' });
+      throw new Error('Awaiting finality.');
+    },
+    readMinerSettlement: async () => ({ refunded: true, tx: transaction }),
+  };
+  const runner = runnerFixture(t, upstream);
+  runner.startWorkflows('inference', { route: 'direct', singleSession: true, cost: 0.6, openingFeeCeiling: 0.05 });
+  await until(() => runner.view('live').inferenceRun.status === 'Checking miner settlement' && !runner.view('live').busy);
+  runner.stop('live');
+  const restored = new Automation(runner.directory, upstream);
+  t.after(() => restored.stop('live'));
+  restored.startWorkflows('inference', { route: 'direct', drain: true });
+  await until(() => restored.view('live').inferenceRun.status === 'Needs attention');
+  assert.equal(restored.view('live').inferenceHold, null);
+  assert.equal(attempts, 1);
 });
 
 test('an uncertain channel blocks rotation until the original refund is finalized', async t => {

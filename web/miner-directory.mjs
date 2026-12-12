@@ -12,6 +12,8 @@ const publishers = new Map([
   ['AMCONSEIL', { name: 'Collectif FLOP', host: /^antju2?\.5-am\.fr$/ }],
   ['BloodMaryDev', { name: 'Ambitious Labs', host: /^m\d{2}\.ambitiouslabs\.duckdns\.org$/ }],
   ['woodfuturebj-boop', { name: 'GPUPark', host: /^m\d{1,2}\.gpupark\.xyz$/ }],
+  ['bitscale-listing', { name: 'Bitscale.vc', host: /^m\d{1,2}-flop\.quantnode\.xyz$/ }],
+  ['luckyinno', { name: 'Luckyinno', host: /^miner[12]\.luckyinno\.com$/ }],
 ]);
 const tensorMeshFeed = 'https://flop.tensormesh.app/api/miners';
 const seed = JSON.parse(readFileSync(new URL('./miners-seed.json', import.meta.url), 'utf8'));

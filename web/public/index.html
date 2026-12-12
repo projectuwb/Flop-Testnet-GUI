@@ -305,11 +305,23 @@
   <dialog id="start-dialog" aria-labelledby="start-dialog-title">
     <h2 id="start-dialog-title">Start both</h2>
     <form id="start-form">
-      <label>Inference opening mode
-        <select id="start-opening-mode" autofocus>
+      <label>Inference run
+        <select id="start-session-mode" autofocus>
+          <option value="continuous">Continuous</option>
+          <option value="single">One signed session</option>
+        </select>
+      </label>
+      <label id="start-opening-mode-label">Inference opening mode
+        <select id="start-opening-mode">
           <option value="prefer">Prefer signed offers · allow force-open</option>
           <option value="signed">Signed offers only</option>
         </select>
+      </label>
+      <label id="start-escrow-label" hidden>Session escrow · test FLOP
+        <input id="start-escrow" type="number" min="0.000001" max="10" step="0.000001" value="0.60" disabled required>
+      </label>
+      <label id="start-fee-label" hidden>Opening-fee ceiling · test FLOP
+        <input id="start-fee" type="number" min="0" step="0.000001" value="0.05" disabled required>
       </label>
       <p id="start-opening-hint" class="hint"></p>
       <p id="start-opening-fee" class="hint"></p>

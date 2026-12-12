@@ -155,7 +155,7 @@ export async function preflight(reconciling = false, report = () => {}, fetcher 
       if (limits.network !== 'testnet' || limits.faucet?.agent?.claimPath !== CLAIM_PATH) {
         throw new TestnetError('FAUCET_LIMITS_UNVERIFIED', 'Faucet identity matched, but its current grant limits could not be verified.');
       }
-      return { ...limits.faucet, stale: limits.stale, delay: retryDelay(response, limits) };
+      return { ...limits.faucet, asyncClaims: chain.asyncClaims === true, stale: limits.stale, delay: retryDelay(response, limits) };
     }],
   ];
   const outcomes = await Promise.allSettled(checks.map(async ([id, detail, check]) => {
@@ -201,21 +201,29 @@ export async function preflight(reconciling = false, report = () => {}, fetcher 
   }
   const cooldown = cooldownMs(faucet.agent.cooldownSeconds);
   if (cooldown === undefined) throw new TestnetError('FAUCET_COOLDOWN_UNVERIFIED', 'FLOP did not report a valid claim cooldown in the current testnet limits.');
-  return { grant, cooldown, rolloverRequiresSpend: faucet.agent.rolloverRequiresSpend === true };
+  return { grant, cooldown, ...(faucet.asyncClaims ? { asyncClaims: true } : {}),
+    rolloverRequiresSpend: faucet.agent.rolloverRequiresSpend === true };
 }
 
 function retryDelay(response, data) {
   const value = response.headers.get('retry-after');
   const headerSeconds = value && (/^\d+$/.test(value) ? Number(value) : (Date.parse(value) - Date.now()) / 1000);
-  const reset = (Date.parse(data.nextEligibleAt ?? data.nextFreeAt ?? '') - Date.now()) / 1000;
+  const reset = (Date.parse(data.nextEligibleAt ?? data.nextFreeAt ?? data.details?.nextEligibleAt ??
+    data.details?.nextFreeAt ?? '') - Date.now()) / 1000;
   const delays = [Number(data.retryAfterSeconds), headerSeconds, reset].filter(value => Number.isFinite(value) && value > 0);
   return delays.length ? Math.ceil(Math.max(...delays)) * 1000 : 0;
 }
 
-export async function submitClaim({ address, nonce, signature }, fetcher = fetch) {
+export async function submitClaim({ address, nonce, signature, asyncClaims, receipt }, fetcher = fetch) {
+  const url = FAUCET + CLAIM_PATH;
+  const polling = typeof receipt === 'string' && /^0x[0-9a-f]{32}$/.test(receipt);
   let result;
   try {
-    result = await requestJson('Faucet claim', FAUCET + CLAIM_PATH, { body: { address, nonce, signature }, timeout: 45_000, fetcher });
+    result = polling
+      ? await requestJson('Faucet claim status', url + '/status', { headers: { Authorization: 'Bearer ' + receipt }, fetcher })
+      : await requestJson('Faucet claim', url, {
+        body: { address, nonce, signature, ...(asyncClaims ? { async: true } : {}) }, timeout: 45_000, fetcher,
+      });
   } catch (error) {
     return { stage: 'pending', code: error.code, message: `${error.message} The same signed request will be checked again.` };
   }
@@ -229,8 +237,27 @@ export async function submitClaim({ address, nonce, signature }, fetcher = fetch
   if (response.ok && data.success === true && tx && status === 'finalized' && grant) {
     return { stage: 'finalized', tx, grant, cooldown: cooldownMs(data.cooldownSeconds) };
   }
+  if (response.status === 202 && (asyncClaims || polling) && data.success === false && status === 'pending' &&
+      typeof data.receipt === 'string' && /^0x[0-9a-f]{32}$/.test(data.receipt) && (!polling || data.receipt === receipt)) {
+    return { stage: 'pending', receipt: data.receipt, delay: delay || 3000, code: 'FAUCET_RECEIPT_PENDING',
+      message: 'The faucet accepted this claim. Checking the saved receipt for finality.' };
+  }
+  if (!tx && response.status === 502 && reason === 'transfer_failed') {
+    return { stage: 'unpaid', code: reason, delay: delay || STATUS_FALLBACK,
+      message: 'The faucet confirmed the transfer failed without paying. A new claim will be signed after the retry wait.' };
+  }
+  if (polling) {
+    return { stage: 'pending', tx, delay: delay || (response.ok ? 5000 : STATUS_FALLBACK),
+      code: response.ok ? 'FAUCET_UNCONFIRMED' : 'FAUCET_HTTP_' + response.status,
+      message: response.ok ? 'Checking the saved receipt until the grant is finalized.'
+        : `Faucet claim status returned HTTP ${response.status}. The saved receipt will be checked again.` };
+  }
   if (response.status === 503 && reason === 'faucet_busy' && data.success !== true && !data.txHash &&
       !['included', 'finalized'].includes(status)) {
+    if (data.queue === 'busy') {
+      return { stage: 'pending', code: reason, delay: delay || STATUS_FALLBACK,
+        message: 'The faucet edge is busy. Retrying the same signed request at the advertised time.' };
+    }
     return { stage: 'busy', code: reason, delay: delay || STATUS_FALLBACK,
       message: 'The faucet queue is full and confirmed this request was unpaid. A new signed claim will be sent after the retry wait.' };
   }
