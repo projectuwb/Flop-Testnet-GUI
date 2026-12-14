@@ -10,6 +10,11 @@ export function sdkModule(path) {
   return import(new URL('./' + path + '.js', import.meta.resolve('@flop-labs/sdk')));
 }
 
+export function compareSignedOffers(a, b) {
+  if (a.minEscrow !== b.minEscrow) return a.minEscrow < b.minEscrow ? -1 : 1;
+  return a.expiry === b.expiry ? 0 : a.expiry > b.expiry ? -1 : 1;
+}
+
 export async function findSignedMinerOffers({ maxEscrow, wallet, offset = 0, fetcher = fetch, matchEndpoint }) {
   const [sdk, { cappedOfferText, offerFromRow }, { verifyMinerEndpointAd, ENDPOINT_AD_REPUBLISH_MS }] = await Promise.all([
     import('@flop-labs/sdk'), sdkModule('compute-channel/offer-row'), sdkModule('miner-admission'),
@@ -54,21 +59,21 @@ export async function findSignedMinerOffers({ maxEscrow, wallet, offset = 0, fet
           miner.equals(ad.account) && Buffer.from(offer.enclaveKey).equals(ad.enclaveKey) ? ad : undefined;
         const entry = matchEndpoint(offer, verifiedAd?.endpoint, verifiedAd);
         if (!entry) continue;
-        const previous = matched.get(entry.miner);
-        if (!previous || offer.minEscrow < previous.sessionOffer.offer.minEscrow ||
-            (offer.minEscrow === previous.sessionOffer.offer.minEscrow && offer.expiry > previous.sessionOffer.offer.expiry)) {
-          matched.set(entry.miner, { ...entry, sessionOffer: session });
-        }
+        const minerId = miner.toString('hex');
+        const alternates = matched.get(minerId) ?? new Map();
+        alternates.set(`${id}:${entry.endpoint}:${Buffer.from(minerSignature).toString('hex')}`,
+          { ...entry, sessionOffer: session });
+        matched.set(minerId, alternates);
       } catch {
         // Bad rows neither become candidates nor prevent inspecting the rest of the page.
       }
     }
   }
-  const candidates = [...matched.values()].sort((a, b) => {
-    const left = a.sessionOffer.offer.minEscrow;
-    const right = b.sessionOffer.offer.minEscrow;
-    return left < right ? -1 : left > right ? 1 : 0;
-  });
+  const candidates = [...matched.values()].map(alternates => {
+    const sessionOffers = [...alternates.values()].sort((a, b) => compareSignedOffers(a.sessionOffer.offer, b.sessionOffer.offer));
+    const { sessionOffer, ...miner } = sessionOffers[0];
+    return { ...miner, sessionOffers };
+  }).sort((a, b) => compareSignedOffers(a.sessionOffers[0].sessionOffer.offer, b.sessionOffers[0].sessionOffer.offer));
   return { candidates, offers: offers.size, unavailable: feeds.flatMap(([, label], i) => pages[i].status === 'rejected' ? [label] : []),
     nextOffset: pages.some(page => page.status === 'fulfilled' && page.value.length === pageSize) ? offset + pageSize : 0 };
 }

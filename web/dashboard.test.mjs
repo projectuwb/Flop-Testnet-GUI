@@ -262,6 +262,41 @@ test('a spend refusal pauses new claims until direct inference settles, then cla
   assert.equal(runner.view('live').inferenceRun.status, 'Stopped');
 });
 
+test('the faucet can recheck the same qualifying finalized payment after an indexing delay', async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const submitted = [];
+  const { runner } = fixture(t, {
+    preflight: async () => ({ grant: 10, minimumRefillSpend: 0.425, rolloverRequiresSpend: true }),
+    submitClaim: async claim => {
+      submitted.push(claim.nonce);
+      return submitted.length === 1
+        ? { stage: 'condition', kind: 'spend', code: 'agent_spend_missing', delay: 400_000, message: 'The indexer has not seen the payment.' }
+        : { stage: 'finalized', tx: TX, grant: 10 };
+    },
+    readPaidInference: async () => { throw new Error('The local finalized payment already proves the amount.'); },
+  });
+  runner.createBurner();
+  runner.claim.grantConfirmedAt = now - 120_000;
+  runner.claim.paidInference = { id: TX, at: now - 60_000, minerPaid: 0.51, finalized: true };
+  runner.startWorkflows('claims');
+  t.mock.timers.tick(1);
+  await new Promise(setImmediate);
+  assert.equal(submitted.length, 1);
+  assert.equal(runner.claim.condition.ignored.includes(TX), false);
+  assert.match(runner.view('live').claimRun.issue, /finalized a 0.51 FLOP miner payment/);
+  const wait = runner.view('live').claimRun.due - Date.now();
+  assert.equal(wait, 400_000);
+  t.mock.timers.tick(wait - 1);
+  await new Promise(setImmediate);
+  assert.equal(submitted.length, 1);
+  t.mock.timers.tick(1);
+  await new Promise(setImmediate);
+  assert.equal(runner.view('live').stats.claims, 1);
+  assert.equal(submitted.length, 2);
+  assert.notEqual(submitted[0], submitted[1]);
+});
+
 test('a quota refusal keeps its retry time after restarting the dashboard', async t => {
   let posts = 0;
   const upstream = {

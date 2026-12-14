@@ -293,9 +293,11 @@ export function createDashboard({
         if (body.target !== undefined && !['claims', 'inference', 'both'].includes(body.target)) throw new Error('Unknown workflow.');
         if (path.endsWith('/start')) {
           const { infer, cap, cost, budget } = body.options ?? {};
-          if (body.target) automation.startWorkflows(body.target, body.singleSession ? {
-            route: 'direct', singleSession: true, cost: body.singleSession.escrow,
-            openingFeeCeiling: body.singleSession.openingFeeCeiling,
+          const signedSession = body.signedSession ?? body.singleSession;
+          const repeatSigned = signedSession?.repeat === true;
+          if (body.target) automation.startWorkflows(body.target, signedSession ? {
+            route: 'direct', singleSession: !repeatSigned, repeatSigned, cost: signedSession.escrow,
+            openingFeeCeiling: signedSession.openingFeeCeiling,
           } : { route: 'direct', useWalletBalance: true, drain: true, openingMode: body.openingMode });
           else automation.start('live', { infer, route: 'direct', cap, cost, budget });
         } else if (!body.target || body.target === 'both') automation.stop('live');

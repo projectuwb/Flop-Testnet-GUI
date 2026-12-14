@@ -21,6 +21,7 @@ const RETRY_STATUS_MAX = 300_000;
 const RETRY_ENROLLMENT = 300_000;
 const FINALITY_CHECK_LIMIT = 10;
 const SETTLEMENT_CHECK_INTERVAL = 300_000;
+const MAX_REFILL_INDEX_WAIT = 3_600_000;
 const emptyStats = () => ({ claims: 0, received: 0, inferences: 0, spent: 0, gatewaySpent: 0, issues: 0 });
 const emptyProfile = (wallet, claims = {}) => ({ total: emptyStats(), events: [], claims, wallet });
 const TESTNET_STEPS = {
@@ -28,8 +29,8 @@ const TESTNET_STEPS = {
   finality: 'Claim confirmation', inference: 'Inference', receipt: 'Inference settlement',
 };
 const emptyRun = () => ({ active: false, busy: false, status: 'Stopped', steps: {} });
-const publicRun = ({ active, busy, status, issue, issueCode, due, checks, lastCheckStarted, lastCheckFinished, quotes, discovery }) =>
-  ({ active, busy, status, issue, issueCode, due, checks, lastCheckStarted, lastCheckFinished, quotes, discovery });
+const publicRun = ({ active, busy, status, issue, issueCode, due, checks, lastCheckStarted, lastCheckFinished, quotes, discovery, offerRejections }) =>
+  ({ active, busy, status, issue, issueCode, due, checks, lastCheckStarted, lastCheckFinished, quotes, discovery, offerRejections });
 const credentialId = key => createHash('sha256').update(key).digest('hex');
 const readBalance = createBalanceReader();
 
@@ -493,6 +494,7 @@ export class Automation {
     delete claim.condition;
     delete claim.spendProofsChecked;
     delete claim.spendCheckedAfterGrant;
+    delete claim.refillIndexRetry;
     this.balanceRevision++;
     run.issue = null;
     run.issueCode = null;
@@ -502,7 +504,10 @@ export class Automation {
     this.report('finality', 'done', detail);
     this.record('live', 'success', detail, s => { s.claims++; s.received += grant; }, tx);
     this.schedule('live', Math.max(0, claim.next - Date.now()));
-    if (this.runs.inference.active && this.runs.inference.status === 'Waiting for funds') this.schedule('inference', 0);
+    const inference = this.runs.inference;
+    if (inference.active && ['Waiting for funds', 'Waiting for a signed offer'].includes(inference.status)) {
+      this.schedule('inference', 0);
+    }
   }
 
   async checkInference(route, miner, cost) {
@@ -594,7 +599,7 @@ export class Automation {
       inferenceRun: publicRun(inferenceRun),
       options: options && { cap: options.cap, cost: options.cost, budget: options.budget, route: options.route, manual: options.manual,
         drain: options.drain, selection: options.selection, useWalletBalance: options.useWalletBalance,
-        singleSession: options.singleSession, openingPolicy: options.openingPolicy },
+        singleSession: options.singleSession, repeatSigned: options.repeatSigned, openingPolicy: options.openingPolicy },
       total, events, wallet, canSignLocally: this.canSignLocally,
       latestInference: lastInference && lastInference.address === wallet?.address ? lastInference : null,
       lastFaucetCheck, lastClaimCheck,
@@ -646,10 +651,11 @@ export class Automation {
       this.schedule('live', 0);
     }
     if (startInference) {
-      if (!settings.resume && !settings.useWalletBalance && !settings.singleSession) this.db.live.inferenceCeiling = settings.cost;
+      if (!settings.resume && !settings.useWalletBalance && !settings.singleSession && !settings.repeatSigned) this.db.live.inferenceCeiling = settings.cost;
       Object.assign(inferenceRun, emptyRun(), { active: true, status: 'Starting', started: Date.now(),
         sessions: 0, gatewayChecks: 0, reservedMicros: 0, issue: null, issueCode: null, inferenceStartedAt: null,
-        checks: 0, lastCheckStarted: null, lastCheckFinished: null, quotes: [], options: settings });
+        checks: 0, lastCheckStarted: null, lastCheckFinished: null, quotes: [], offerRejections: [], discovery: null,
+        offerCursor: 0, liveOfferCursor: 0, discoveryOffset: 0, options: settings });
       this.record('live', 'info', settings.resume ? 'Checking saved gateway receipt.' : settings.manual
         ? 'Manual inference requested.' : 'Wallet inference automation started.');
       this.schedule('inference', 0);
@@ -663,9 +669,10 @@ export class Automation {
     const manual = options.manual === true;
     const resume = options.resume === true;
     const singleSession = options.singleSession === true;
-    const drain = options.drain === true && !manual;
     const route = options.route ?? (this.db.live.inference ? 'direct' : 'gateway');
-    const useWalletBalance = route === 'direct' && drain && options.useWalletBalance === true;
+    const repeatSigned = options.repeatSigned === true && route === 'direct' && !manual && !singleSession;
+    const drain = (options.drain === true || repeatSigned) && !manual;
+    const useWalletBalance = route === 'direct' && drain && !repeatSigned && options.useWalletBalance === true;
     const selection = this.db.live.minerSelection ?? 'auto';
     if (!['gateway', 'direct'].includes(route)) throw new Error('Choose a supported inference route.');
     if (!this.canSignLocally) throw new Error('Select and unlock a signing wallet in Accounts before starting inference.');
@@ -693,13 +700,13 @@ export class Automation {
       if (!['prefer', 'signed'].includes(options.openingMode)) throw new Error('Choose an opening mode.');
       openingPolicy.signedOffersOnly = options.openingMode === 'signed';
     }
-    if (singleSession) {
+    if (singleSession || repeatSigned) {
       const fee = flopMicros(options.openingFeeCeiling);
       if (!Number.isSafeInteger(fee) || fee < 0) throw new Error('Enter a nonnegative opening-fee ceiling.');
       openingPolicy.signedOffersOnly = true;
       openingPolicy.openingFeeCeiling = fee / MICROS_PER_FLOP;
     }
-    return { cap, cost, budget, costMicros, budgetMicros, route, manual, resume, drain, selection, useWalletBalance, singleSession,
+    return { cap, cost, budget, costMicros, budgetMicros, route, manual, resume, drain, selection, useWalletBalance, singleSession, repeatSigned,
       openingPolicy, prompt: options.prompt };
   }
 
@@ -874,7 +881,7 @@ export class Automation {
   }
 
   waitForInferenceFunds(run) {
-    if (!this.runs.live.active && !run.options.singleSession) {
+    if (!this.runs.live.active && !run.options.singleSession && !run.options.repeatSigned) {
       this.stopWorkflow('inference', 'Balance too low');
       return;
     }
@@ -883,6 +890,8 @@ export class Automation {
   }
 
   waitForSignedOffer(run, lastFailure) {
+    const recent = run.offerRejections?.at(-1);
+    if (recent?.at >= run.lastCheckStarted) lastFailure ??= `${recent.miner} · ${recent.message}`;
     const detail = 'Waiting for a valid signed miner offer within the escrow budget.' +
       (lastFailure ? ' Last miner check: ' + lastFailure : '');
     this.waitForOpening(run, 'Waiting for a signed offer', 'MINER_NO_SIGNED_OFFER', detail);
@@ -890,8 +899,9 @@ export class Automation {
   }
 
   waitForOpeningFee(run) {
-    const detail = 'The estimated opening fee exceeds your ' + run.options.openingPolicy.openingFeeCeiling +
-      ' test FLOP ceiling. Waiting for a lower quote.';
+    const ceiling = run.options.openingPolicy.openingFeeCeiling;
+    const detail = ceiling == null ? 'The FLOP SDK flagged a high fee multiplier. Waiting for a lower quote.'
+      : `The estimated opening fee exceeds your ${ceiling} test FLOP ceiling. Waiting for a lower quote.`;
     this.waitForOpening(run, 'Waiting for lower fees', 'INFERENCE_OPENING_FEE_LIMIT', detail);
     return true;
   }
@@ -910,12 +920,19 @@ export class Automation {
     run.quotes = [];
     run.status = 'Checking wallet balance';
     const ceiling = run.options.useWalletBalance ? Infinity : run.options.cost;
-    const balance = run.options.useWalletBalance && this.upstream.readBalance
+    const balance = (run.options.useWalletBalance || run.options.repeatSigned) && this.upstream.readBalance
       ? BigInt(await this.upstream.readBalance(this.address).catch(error => {
         const detail = error instanceof TestnetError ? ' ' + error.message : '';
         throw new TestnetError('INFERENCE_RPC_UNREACHABLE', 'Could not read the finalized balance to choose a miner.' + detail);
       })) : null;
     if (!run.active) return true;
+    if (run.options.repeatSigned && balance !== null && balance < flopRaw(ceiling)) {
+      const detail = `Waiting for a finalized balance that can fund the next ${ceiling} FLOP signed session.`;
+      run.issue = detail;
+      run.issueCode = 'INFERENCE_FUNDS_LOW';
+      this.report('inference', 'waiting', detail, run.issueCode);
+      return false;
+    }
     run.status = 'Finding a miner';
     await this.miners.refresh();
     if (!run.active) return true;
@@ -939,7 +956,7 @@ export class Automation {
     if (alternative) candidates.push(alternative);
     // Rotate untried listings across checks while keeping the last paid miner preferred.
     const offerOnlyEntries = this.miners.candidateList(Infinity, claim.provenMiners, claim.preferredMiner, this.address, true);
-    const eligibleOffers = run.options.singleSession
+    const eligibleOffers = run.options.singleSession || run.options.repeatSigned
       ? [...offerOnlyEntries.filter(entry => entry.minimum === null || entry.minimum <= ceiling),
         ...offerOnlyEntries.filter(entry => entry.minimum > ceiling)]
       : offerOnlyEntries;
@@ -976,7 +993,7 @@ export class Automation {
         if (result === 'fee limit') feeLimited = true;
       } catch (error) {
         if (run.options.singleSession && (error.refunded || error.code === 'MINER_OPEN_REJECTED')) throw error;
-        const minerFailure = /^MINER_(UNREACHABLE|UNCALIBRATED|MODEL_UNVERIFIED|OPEN_REJECTED|HTTP_\d+)$/.test(error.code ?? '');
+        const minerFailure = /^MINER_(UNREACHABLE|UNCALIBRATED|MODEL_UNVERIFIED|OPEN_REJECTED|PROOF_[A-Z]+|HTTP_\d+)$/.test(error.code ?? '');
         if (error.refunded && claim.inference) {
           delete claim.inference;
           this.balanceRevision++;
@@ -1164,7 +1181,7 @@ export class Automation {
     if (!claim.request) {
       const nonce = String(Math.max(Date.now(), Number(claim.lastNonce ?? 0) + 1));
       claim.request = { address: this.address, nonce, grant: availability.grant, cooldown: availability.cooldown,
-        asyncClaims: availability.asyncClaims === true };
+        asyncClaims: availability.asyncClaims === true, minimumRefillSpend: availability.minimumRefillSpend };
       claim.lastNonce = nonce;
       this.save();
     }
@@ -1253,14 +1270,29 @@ export class Automation {
         ? Math.max(0, claim.grantConfirmedAt + request.cooldown - Date.now()) : 0;
       const delay = result.delay || (walletWindow ? 86_400_000 : Math.max(cooldownRemaining, RETRY_STATUS_MAX));
       const consumed = claim.spendProofsChecked ?? [];
-      claim.condition = { kind, code: result.code, message: result.message,
-        ...(kind === 'spend' ? { after: claim.grantConfirmedAt ?? Date.now(), ignored: consumed,
-          notBefore: Date.now() + (result.delay ?? 0) } : {}) };
+      const after = claim.grantConfirmedAt ?? 0;
+      const minimum = availability.minimumRefillSpend ?? request.minimumRefillSpend;
+      const retryPaid = kind === 'spend' && spendProof?.finalized === true && spendProof.at > after &&
+        Number.isFinite(minimum) && spendProof.minerPaid >= minimum;
+      let spendDelay = result.delay ?? 0;
+      if (retryPaid) {
+        // A confirmed miner payment can take time to become visible to the faucet.
+        // Keep the same evidence and space out new claims using the faucet's delay.
+        const previous = claim.refillIndexRetry?.id === spendProof.id ? claim.refillIndexRetry.failures : 0;
+        const failures = Math.min(previous + 1, 5);
+        claim.refillIndexRetry = { id: spendProof.id, failures };
+        spendDelay = Math.max(spendDelay, Math.min(MAX_REFILL_INDEX_WAIT, SETTLEMENT_CHECK_INTERVAL * 2 ** (failures - 1)));
+        run.issue = `Testnet finalized a ${spendProof.minerPaid} FLOP miner payment. Waiting to retry faucet eligibility.`;
+      }
+      claim.condition = { kind, code: result.code, message: run.issue,
+        ...(kind === 'spend' ? { after: claim.grantConfirmedAt ?? (retryPaid ? spendProof.at - 1 : Date.now()),
+          ignored: retryPaid ? consumed.filter(id => id !== spendProof.id) : consumed,
+          notBefore: Date.now() + spendDelay } : {}) };
       if (kind !== 'spend') claim.next = Date.now() + delay;
       run.status = kind === 'spend' ? 'Waiting for qualifying spend' : kind === 'quota' ? 'Waiting for quota' : 'Cooling down';
-      this.report('claim', 'waiting', result.message, result.code);
-      this.record('live', 'info', result.message);
-      this.schedule('live', kind === 'spend' ? Math.max(delay, SETTLEMENT_CHECK_INTERVAL) : delay);
+      this.report('claim', 'waiting', run.issue, result.code);
+      this.record('live', 'info', run.issue);
+      this.schedule('live', kind === 'spend' ? Math.max(delay, spendDelay, SETTLEMENT_CHECK_INTERVAL) : delay);
     } else {
       this.report('claim', 'failed', result.message, result.code);
       this.record('live', 'error', result.message);
@@ -1325,9 +1357,15 @@ export class Automation {
     });
     this.report('inference', 'working', `Checking ${minerLabel} and the on-chain testnet balance.`);
     const key = this.signingKey();
+    const onOfferRejected = (candidate, rejection) => {
+      const nonce = candidate.sessionOffer?.offer.nonce;
+      const entry = { miner: candidate.label ?? minerLabel, nonce: nonce == null ? undefined : String(nonce),
+        code: rejection.code, message: rejection.message, at: Date.now() };
+      run.offerRejections = [...(run.offerRejections ?? []), entry].slice(-16);
+    };
     const result = await this.upstream.runInference(miner, key, {
       cost, prompt, via, index: run.sessions, useWalletBalance: run.options.useWalletBalance,
-      sessionOffer: miner.sessionOffer,
+      onOfferRejected,
       singleSession: run.options.singleSession,
       openingFeeCeiling: run.options.openingPolicy.openingFeeCeiling,
       waitForFunds: run.options.selection === 'auto' || !run.options.manual,
@@ -1365,6 +1403,7 @@ export class Automation {
         this.report('receipt', 'working', 'Waiting for settlement');
       },
     });
+    if (via === 'offer' && result?.rejection && !result.reported) onOfferRejected(miner, result.rejection);
     if (result?.noOffer) return 'no offer';
     if (result?.feeLimited) return 'fee limit';
     if (result?.needsFunds) {
@@ -1390,19 +1429,21 @@ export class Automation {
     run.issueCode = null;
     if (verified) run.sessions++;
     if ((result.minerPaid ?? result.spent) > 0) {
-      claim.paidInference = { id: result.channel ?? result.tx, at: Date.now() };
+      claim.paidInference = { id: result.channel ?? result.tx, at: Date.now(),
+        ...(result.minerPaid === undefined ? {} : { minerPaid: result.minerPaid, finalized: true }) };
       if (verified) {
         claim.provenMiners ??= {};
         claim.provenMiners[miner.miner] = { at: claim.paidInference.at, tx: result.tx };
         claim.preferredMiner = miner.miner;
-        claim.lastPaidMiner = { miner: miner.miner, label: miner.label ?? miner.model, at: claim.paidInference.at, tx: result.tx, spent: result.spent };
+        claim.lastPaidMiner = { miner: miner.miner, label: miner.label ?? miner.model, at: claim.paidInference.at, tx: result.tx,
+          spent: result.spent, minerPaid: result.minerPaid };
       }
       if (claim.condition?.kind === 'spend') this.schedule('live', 0);
     }
     this.balanceRevision++;
     this.report('receipt', 'done', 'Wallet-funded inference settled.');
     this.traceInference(run, 'Settled', 'Testnet confirmed the wallet-funded inference settlement.', {
-      code: null, spent: result.spent, tx: result.tx,
+      code: null, spent: result.spent, minerPaid: result.minerPaid, tx: result.tx,
       ...(typeof result.output === 'string' ? { output: result.output.slice(0, 8192) } : {}),
     }, false);
     this.record('live', 'success', verified ? `${miner.label ?? miner.model} settled ${result.spent} test FLOP.`

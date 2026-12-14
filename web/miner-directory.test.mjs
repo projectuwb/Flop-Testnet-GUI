@@ -8,6 +8,7 @@ import { Automation } from './automation.mjs';
 import { MinerDirectory, minerCost, parseOperatorListings } from './miner-directory.mjs';
 import { verifyMinerSettlement } from './miner-settlement.mjs';
 import { TestnetError } from './testnet.mjs';
+import { createDashboard } from './server.mjs';
 
 const transaction = '0x' + 'a'.repeat(64);
 const channel = '0x' + 'b'.repeat(64);
@@ -182,12 +183,12 @@ test('a discovered offer goes ahead of the directory rotation without changing t
   const sessionOffer = { offer: { minEscrow: 500000000000000000n } };
   directory.signedCandidates = async maxEscrow => {
     assert.equal(maxEscrow, 600000000000000000n);
-    return { candidates: [{ ...entry, sessionOffer }], offers: 1, unavailable: ['FLOP Mesh'], nextOffset: 0 };
+    return { candidates: [{ ...entry, sessionOffers: [{ ...entry, sessionOffer }] }], offers: 1, unavailable: ['FLOP Mesh'], nextOffset: 0 };
   };
   const tried = [];
   const runner = runnerFixture(t, { runInference: async (miner, _key, options) => {
     tried.push(miner.label);
-    assert.equal(options.sessionOffer, sessionOffer);
+    assert.equal(miner.sessionOffers[0].sessionOffer, sessionOffer);
     assert.equal(options.via, 'offer');
     assert.equal(options.cost, 0.6);
     assert.equal(options.openingFeeCeiling, 0.05);
@@ -198,6 +199,52 @@ test('a discovered offer goes ahead of the directory rotation without changing t
   await until(() => runner.view('live').inferenceRun.status === 'Completed');
   assert.deepEqual(tried, ['m08-flop']);
   assert.deepEqual(runner.view('live').inferenceRun.discovery, { offers: 1, matched: 1, unavailable: ['FLOP Mesh'] });
+});
+
+test('repeat signed sessions resume at the same escrow and fee ceiling after a finalized refill', async t => {
+  let balance = 1026885000000000000n;
+  let releaseRefill;
+  const refill = new Promise(resolve => { releaseRefill = resolve; });
+  const openings = [];
+  const runner = runnerFixture(t, {
+    readBalance: async () => balance,
+    preflight: async () => ({ grant: 10, cooldown: 60_000, rolloverRequiresSpend: true }),
+    readPaidInference: async () => null,
+    submitClaim: async () => {
+      await refill;
+      balance += 10000000000000000000n;
+      return { stage: 'finalized', grant: 10, tx: transaction };
+    },
+    runInference: async (miner, _key, options) => {
+      openings.push([options.via, options.cost, options.openingFeeCeiling]);
+      await options.prepare({ channelId: channel, miner: miner.miner, escrow: '600000000000000000' });
+      balance -= 610000000000000000n;
+      return { spent: 0.6, minerPaid: 0.51, tx: transaction };
+    },
+  });
+  const after = Date.now() - 86_400_000;
+  Object.assign(runner.claim, { grantConfirmedAt: after, condition: { kind: 'spend', code: 'agent_spend_missing', after,
+    message: 'Waiting for a finalized miner payment.' } });
+  const port = 18816;
+  const { server, desktopUrl } = createDashboard({ automation: runner, port });
+  await new Promise(resolve => server.listen(port, '127.0.0.1', resolve));
+  t.after(() => { releaseRefill(); return new Promise(resolve => server.close(resolve)); });
+  const desktop = new URL(desktopUrl);
+  const token = new URLSearchParams(desktop.hash.slice(1)).get('access');
+  const start = await fetch(desktop.origin + '/api/start', { method: 'POST',
+    headers: { Authorization: 'Bearer ' + token, Origin: desktop.origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target: 'both', signedSession: { repeat: true, escrow: 0.6, openingFeeCeiling: 0.05 } }),
+  });
+  assert.equal(start.status, 200);
+  await until(() => runner.view('live').stats.inferences === 1 && !runner.runs.inference.busy);
+  assert.equal(runner.view('live').latestInference.minerPaid, 0.51);
+  await runner.step('inference');
+  assert.equal(runner.view('live').inferenceRun.status, 'Waiting for funds');
+  releaseRefill();
+  await until(() => runner.view('live').stats.inferences === 2 && !runner.runs.inference.busy);
+  assert.deepEqual(openings, [['offer', 0.6, 0.05], ['offer', 0.6, 0.05]]);
+  assert.equal(runner.view('live').stats.claims, 1);
+  assert.equal(runner.view('live').inferenceRun.active, true);
 });
 
 test('one signed session stops after a recovered refund even when restarted in continuous mode', async t => {

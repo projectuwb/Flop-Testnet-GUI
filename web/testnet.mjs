@@ -201,7 +201,11 @@ export async function preflight(reconciling = false, report = () => {}, fetcher 
   }
   const cooldown = cooldownMs(faucet.agent.cooldownSeconds);
   if (cooldown === undefined) throw new TestnetError('FAUCET_COOLDOWN_UNVERIFIED', 'FLOP did not report a valid claim cooldown in the current testnet limits.');
+  const minimum = faucet.agent.minimumRefillSpendFlop;
+  const minimumRefillSpend = (typeof minimum === 'string' && /^\d+(\.\d+)?$/.test(minimum)) || typeof minimum === 'number'
+    ? Number(minimum) : NaN;
   return { grant, cooldown, ...(faucet.asyncClaims ? { asyncClaims: true } : {}),
+    ...(Number.isFinite(minimumRefillSpend) && minimumRefillSpend >= 0 ? { minimumRefillSpend } : {}),
     rolloverRequiresSpend: faucet.agent.rolloverRequiresSpend === true };
 }
 

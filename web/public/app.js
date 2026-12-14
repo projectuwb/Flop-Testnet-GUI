@@ -538,13 +538,16 @@ el('copy-diagnostics').onclick = async () => {
     ...(live ? ['Current run totals: ' + live.stats.received + ' FLOP claimed · ' + live.stats.inferences +
       ' settled inference sessions · ' + live.stats.spent + ' FLOP spent from selected wallet · ' + (live.stats.gatewaySpent ?? 0) + ' gateway FLOP used'] : []),
     ...(live?.options ? ['Inference settings: ' + routeLabels[live.options.route] + ' · ' +
-      (live.options.singleSession ? 'one signed session · ' : '') +
+      (live.options.singleSession ? 'one signed session · ' : live.options.repeatSigned ? 'repeat signed sessions · ' : '') +
       (live.options.useWalletBalance ? 'maximum affordable escrow' : live.options.cost + ' FLOP ceiling per session') +
       (live.options.route === 'direct' ? ' · ' + live.options.selection : '')] : []),
     ...(live?.inferenceRun.quotes ?? []).map(quote => 'Inference quote · ' + formatQuote(quote)),
     ...(offerDiscovery ? ['Signed offer feed: ' + offerDiscovery.offers + ' signed offers within escrow · ' +
       offerDiscovery.matched + ' candidate miners with matched endpoints' + (offerDiscovery.unavailable.length
         ? ' · unavailable sources ' + offerDiscovery.unavailable.join(', ') : '')] : []),
+    ...(live?.inferenceRun.offerRejections ?? []).map(rejection => 'Offer check · ' + new Date(rejection.at).toISOString() +
+      ' · ' + rejection.miner + (rejection.nonce == null ? '' : ' · nonce ' + rejection.nonce) +
+      ' · ' + rejection.code + ' · ' + rejection.message),
     ...(openingPolicy ? ['Opening policy · ' + (openingPolicy.signedOffersOnly ? 'Signed offers only' : 'Force-open allowed') +
       ' · ' + (openingPolicy.openingFeeCeiling == null ? 'No fee ceiling' : 'Fee ceiling ' + openingPolicy.openingFeeCeiling + ' test FLOP')] : []),
     ...(live?.gatewayPending ? ['Gateway recovery: saved receipt pending'] : []),
@@ -561,6 +564,7 @@ el('copy-diagnostics').onclick = async () => {
       ...(workflow.channel ? ['Channel: ' + workflow.channel] : []),
       ...(workflow.tx ? ['Settlement transaction: ' + workflow.tx] : []),
       ...(workflow.spent === undefined ? [] : ['Settled test FLOP: ' + workflow.spent]),
+      ...(workflow.minerPaid === undefined ? [] : ['Finalized miner payment: ' + workflow.minerPaid + ' test FLOP']),
       ...(workflow.code ? ['Inference code: ' + workflow.code] : []),
       ...workflow.history.map(step => new Date(step.at).toISOString() + ' · ' + step.phase + ' · ' + step.message),
     ] : []),
@@ -861,15 +865,18 @@ el('miner-settings').onsubmit = event => {
 
 let workflowToStart;
 function explainStartMode() {
-  const single = el('start-session-mode').value === 'single';
-  show('start-opening-mode-label', !single);
-  el('start-opening-mode').disabled = single;
+  const mode = el('start-session-mode').value;
+  const fixed = mode !== 'continuous';
+  show('start-opening-mode-label', !fixed);
+  el('start-opening-mode').disabled = fixed;
   for (const field of ['escrow', 'fee']) {
-    show('start-' + field + '-label', single);
-    el('start-' + field).disabled = !single;
+    show('start-' + field + '-label', fixed);
+    el('start-' + field).disabled = !fixed;
   }
-  show('start-opening-fee', !single);
-  text('start-opening-hint', single
+  show('start-opening-fee', !fixed);
+  text('start-opening-hint', mode === 'repeat'
+    ? 'Keep looking for signed offers at this escrow and fee ceiling. Wait for funds between sessions when needed. Recovery fees are separate.'
+    : mode === 'single'
     ? 'Wait for a signed offer, then stop inference after the session is resolved. Recovery fees are separate.'
     : el('start-opening-mode').value === 'signed'
     ? 'Wait for a signed miner offer that fits your wallet.'
@@ -906,10 +913,12 @@ el('start-form').onsubmit = event => {
   event.preventDefault();
   const target = workflowToStart;
   const openingMode = el('start-opening-mode').value;
-  const singleSession = el('start-session-mode').value === 'single'
-    ? { escrow: el('start-escrow').valueAsNumber, openingFeeCeiling: el('start-fee').valueAsNumber } : undefined;
+  const mode = el('start-session-mode').value;
+  const signedSession = mode === 'continuous' ? undefined : {
+    repeat: mode === 'repeat', escrow: el('start-escrow').valueAsNumber, openingFeeCeiling: el('start-fee').valueAsNumber,
+  };
   el('start-dialog').close();
-  void act(() => api('start', { target, openingMode, singleSession }))();
+  void act(() => api('start', { target, openingMode, signedSession }))();
 };
 
 function toggleWorkflow(target, active) {

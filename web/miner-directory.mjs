@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { lookup } from 'node:dns/promises';
+import { BlockList } from 'node:net';
 import { inferenceSettings } from './inference.mjs';
 import { flopMicros } from './inference-budget.mjs';
 import { findSignedMinerOffers } from './signed-offer-discovery.mjs';
@@ -121,16 +122,25 @@ export function minerCost(entry, ceiling) {
   return ceiling;
 }
 
-export async function checkPublicMinerHost(endpoint) {
+const nonPublicV6 = new BlockList();
+for (const [address, prefix] of [['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3ffe::', 16], ['3fff::', 20]]) {
+  nonPublicV6.addSubnet(address, prefix, 'ipv6');
+}
+
+export async function checkPublicMinerHost(endpoint, resolve = lookup) {
   let addresses;
   try {
-    addresses = await lookup(new URL(endpoint).hostname, { all: true });
+    addresses = await resolve(new URL(endpoint).hostname, { all: true });
   } catch {
     throw new TestnetError('MINER_UNREACHABLE', 'The published miner hostname could not be resolved.');
   }
-  // The approved operator publishes IPv4 endpoints. Skip a host if any answer
-  // falls outside publicly routed IPv4, including transition and private ranges.
+  // Accept public A and AAAA answers. Reject mixed public and private answers,
+  // including IPv6 transition ranges which can embed a private IPv4 address.
   if (!addresses.length || addresses.some(record => {
+    if (record.family === 6) {
+      const prefix = Number.parseInt(record.address.split(':')[0], 16);
+      return !(prefix >= 0x2000 && prefix < 0x4000) || nonPublicV6.check(record.address, 'ipv6');
+    }
     const [a, b, c] = record.address.split('.').map(Number);
     return record.family !== 4 || a === 0 || a === 10 || a === 127 || a >= 224 ||
       (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||

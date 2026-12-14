@@ -2,7 +2,7 @@ import { createPrivateKey } from 'node:crypto';
 import { isIP } from 'node:net';
 import { accountBytes, GENESIS, RPC, TestnetError } from './testnet.mjs';
 import { availableEscrow, flopRaw, describeEscrow, walletFloors } from './inference-budget.mjs';
-import { mailbox, mesh, sdkModule } from './signed-offer-discovery.mjs';
+import { compareSignedOffers, mailbox, mesh, sdkModule } from './signed-offer-discovery.mjs';
 
 const FLOP = 10n ** 18n;
 const precisions = ['FP32', 'FP16', 'BF16', 'INT8', 'INT4', 'Mixed'];
@@ -75,7 +75,7 @@ export function journaledOpening({ sdk, api, signer, settings, options, minimum,
       channelId: '0x' + Buffer.from(channelId).toString('hex'), nonce: String(nonce), escrow: String(escrow),
     };
     const prepared = await submitter.prepare(pallet, method, args, async (at, bytes) => {
-      if ((options.singleSession || options.sessionOffer) && route === 'offer') {
+      if (route === 'offer') {
         const [used, block] = await Promise.all([
           at.query.computeChannel.usedOfferNonces(settings.miner, nonce), at.query.system.number(),
         ]);
@@ -128,76 +128,115 @@ async function requestMinerOffer({ computeChannel }, api, identity, settings, bu
     if (!body) return null;
     const signed = offerFromRow(JSON.parse(body));
     if (!Buffer.from(identity.modelHash).equals(signed.offer.modelHash) || signed.offer.precision !== identity.precision) return null;
-    return (await offerIsCurrent(computeChannel, api, settings.miner, budget, signed)) ? signed : null;
+    const head = await api.rpc.chain.getFinalizedHead();
+    const [at, header] = await Promise.all([api.at(head), api.rpc.chain.getHeader(head)]);
+    return await offerRejection(computeChannel, api, at, header, settings.miner, budget, signed) ? null : signed;
   } catch {
     return null;
   }
 }
 
-async function offerIsCurrent(computeChannel, api, address, budget, { offer, minerSignature }) {
-  const head = await api.rpc.chain.getFinalizedHead();
-  const [at, header] = await Promise.all([api.at(head), api.rpc.chain.getHeader(head)]);
+export async function offerRejection(computeChannel, api, at, header, address, budget, { offer, minerSignature }) {
   const miner = accountBytes(address);
-  if (offer.forward || !miner.equals(accountBytes(offer.miner)) || offer.minEscrow > budget || offer.maxTurns < 1 ||
-      offer.maxTurns > Number(at.consts.computeChannel.maxSettlementTurns.toString()) || offer.maxDuration <= 0n ||
-      offer.expiry <= BigInt(header.number.toString()) || offer.feeProfile !== await computeChannel.newSessionOfferFeeProfile(at)) return false;
+  if (offer.forward || !miner.equals(accountBytes(offer.miner)) || offer.maxTurns < 1 ||
+      offer.maxTurns > Number(at.consts.computeChannel.maxSettlementTurns.toString()) || offer.maxDuration <= 0n) {
+    return new TestnetError('MINER_OFFER_TERMS', 'The signed terms do not describe a supported spot session for this miner.');
+  }
+  if (offer.minEscrow > budget) return new TestnetError('MINER_OFFER_ESCROW', 'The signed minimum exceeds the requested escrow.');
+  if (offer.expiry <= BigInt(header.number.toString())) {
+    return new TestnetError('MINER_OFFER_EXPIRED', `The offer expired at block ${offer.expiry}.`);
+  }
+  if (offer.feeProfile !== await computeChannel.newSessionOfferFeeProfile(at)) {
+    return new TestnetError('MINER_OFFER_FEE_PROFILE', 'The signed offer uses a fee profile the current runtime does not accept.');
+  }
   await computeChannel.ready();
-  if (!computeChannel.verify(miner, computeChannel.sessionOfferMessage(api.genesisHash.toU8a(), offer), minerSignature)) return false;
-  return (await at.query.computeChannel.usedOfferNonces(address, offer.nonce)).isSome === false;
+  if (!computeChannel.verify(miner, computeChannel.sessionOfferMessage(api.genesisHash.toU8a(), offer), minerSignature)) {
+    return new TestnetError('MINER_OFFER_SIGNATURE', 'The offer signature does not verify for this miner on Testnet.');
+  }
+  if ((await at.query.computeChannel.usedOfferNonces(address, offer.nonce)).isSome) {
+    return new TestnetError('MINER_OFFER_USED', 'The finalized chain already shows this offer nonce was used.');
+  }
+  return null;
 }
 
-const modelMatches = (slug, name) => slug.toLowerCase() === name.toLowerCase() ||
-  slug.split('/').at(-1).toLowerCase() === name.split('/').at(-1).toLowerCase();
-
 export async function verifyOfferedMiner({ computeChannel, api, at, settings, offer, fetcher = fetch }) {
-  const { chainText } = await sdkModule('chain-text');
   const registry = at.query.modelRegistry;
   const [raw, allowed, measured, evidence] = await Promise.all([
     registry.models(offer.modelHash),
     registry.allowedDecodePolicies(offer.modelHash),
     registry.measuredRoots(offer.modelHash, precisions[offer.precision]),
-    computeChannel.requestSessionInfoProof(settings.endpoint.replace(/\/$/, ''), fetcher, AbortSignal.timeout(8_000)),
+    computeChannel.requestSessionInfoProof(settings.endpoint.replace(/\/$/, ''), fetcher).catch(error => {
+      const status = /^info proof refused: HTTP (\d{3})$/.exec(error.message)?.[1];
+      throw new TestnetError('MINER_PROOF_UNAVAILABLE', status ? `The readiness proof endpoint returned HTTP ${status}.`
+        : 'The miner did not return a readable readiness proof over HTTPS.');
+    }),
   ]);
   if (!raw.isSome || !allowed.isSome || !measured.isSome) {
     throw new TestnetError('MINER_MODEL_UNVERIFIED', 'The offer model has no verified Testnet registry identity.');
   }
   const model = raw.unwrap();
-  const registryModel = chainText(model.modelName);
-  const registryVersion = chainText(model.version);
   const wire = evidence.proof?.model_identity;
-  const decodePolicyHash = Array.from(allowed.unwrap(), policy => policy.toU8a(true))
-    .find(policy => Buffer.from(policy).toString('hex') === wire?.decode_policy_hash);
-  const hash = '0x' + Buffer.from(offer.modelHash).toString('hex');
-  if (model.status.toString() !== 'Verified' || !Array.from(model.supportedPrecisions).some(p => p.toString() === precisions[offer.precision]) ||
-      (settings.model !== hash && !modelMatches(settings.model, registryModel)) || !decodePolicyHash ||
-      typeof wire?.requested_slug !== 'string' || !modelMatches(wire.requested_slug, registryModel) ||
-      typeof wire.backend_model_name !== 'string') {
-    throw new TestnetError('MINER_MODEL_UNVERIFIED', 'The miner’s ready proof does not match the verified offer model and policy.');
+  const hex = bytes => Buffer.from(bytes).toString('hex');
+  if (!wire || typeof wire.requested_slug !== 'string' || !wire.requested_slug.trim() ||
+      typeof wire.registry_model !== 'string' || typeof wire.registry_version !== 'string' || typeof wire.backend_model_name !== 'string') {
+    throw new TestnetError('MINER_PROOF_FORMAT', 'The signed readiness response is missing model identity fields.');
   }
-  const modelIdentity = { requestedSlug: wire.requested_slug, registryModel, registryVersion, modelHash: offer.modelHash,
-    measuredRoot: measured.unwrap().toU8a(true), decodePolicyHash, precision: offer.precision, backendModelName: wire.backend_model_name };
-  computeChannel.verifyProvenSessionInfo(evidence, {
-    genesisHash: api.genesisHash.toU8a(), account: accountBytes(settings.miner), minerAddress: settings.miner,
-    enclaveKey: offer.enclaveKey, modelIdentity,
-  });
+  if (evidence.proof.genesis_hash !== hex(api.genesisHash.toU8a()) ||
+      evidence.proof.account_id !== hex(accountBytes(settings.miner)) || evidence.proof.enclave_key !== hex(offer.enclaveKey)) {
+    throw new TestnetError('MINER_PROOF_PEER', 'The readiness response names a different Testnet, miner account, or offer session key.');
+  }
+  if (wire.model_hash !== hex(offer.modelHash) || wire.precision !== offer.precision) {
+    throw new TestnetError('MINER_PROOF_MODEL', 'The readiness response model hash or precision differs from the signed offer.');
+  }
+  if (model.status.toString() !== 'Verified' || !Array.from(model.supportedPrecisions).some(p => p.toString() === precisions[offer.precision])) {
+    throw new TestnetError('MINER_MODEL_UNVERIFIED', 'Testnet has not verified the offered model hash and precision.');
+  }
+  const measuredRoot = measured.unwrap().toU8a(true);
+  if (wire.measured_root !== hex(measuredRoot)) {
+    throw new TestnetError('MINER_PROOF_ROOT', 'The miner’s measured model root differs from the finalized registry root.');
+  }
+  const decodePolicyHash = Array.from(allowed.unwrap(), policy => policy.toU8a(true))
+    .find(policy => hex(policy) === wire.decode_policy_hash);
+  if (!decodePolicyHash) {
+    throw new TestnetError('MINER_PROOF_POLICY', 'The miner’s decode policy is not allowed for this model in the finalized registry.');
+  }
+  // Model labels are signed by the worker. The offer and the chain bind the hash,
+  // precision, measured root and allowed policy, independent of directory spelling.
+  const modelIdentity = { requestedSlug: wire.requested_slug, registryModel: wire.registry_model, registryVersion: wire.registry_version,
+    modelHash: offer.modelHash, measuredRoot, decodePolicyHash, precision: offer.precision, backendModelName: wire.backend_model_name };
+  try {
+    computeChannel.verifyProvenSessionInfo(evidence, {
+      genesisHash: api.genesisHash.toU8a(), account: accountBytes(settings.miner), minerAddress: settings.miner,
+      enclaveKey: offer.enclaveKey, modelIdentity,
+    });
+  } catch (error) {
+    if (error instanceof computeChannel.AuthenticatedMinerUnreadyError) {
+      throw new TestnetError('MINER_PROOF_UNREADY', 'The miner signed a current response saying it is not ready.');
+    }
+    throw new TestnetError('MINER_PROOF_SIGNATURE', 'The readiness signature did not verify for the fresh challenge and offer key.');
+  }
   if (settings.advertisedModelHash) {
     const { modelIdentityHash } = await sdkModule('miner-admission');
     if (!Buffer.from(settings.advertisedModelHash).equals(modelIdentityHash(modelIdentity))) {
-      throw new TestnetError('MINER_MODEL_UNVERIFIED', 'The signed endpoint ad and ready proof describe different model identities.');
+      throw new TestnetError('MINER_PROOF_AD', 'The signed endpoint ad and readiness proof describe different model identities.');
     }
   }
   return modelIdentity;
 }
 
-async function chooseOffer(sdk, api, identity, settings, budget, checkEndpoint) {
+async function minerOffers(sdk, api, identity, settings, budget, checkEndpoint) {
   const operator = offerSources.get(settings.operator);
   const sources = operator ? [mailbox, operator] : [mailbox];
   const results = await Promise.allSettled(sources.map(indexerUrl => sdk.listDirectSessionOffers({
     api, indexerUrl, miner: settings.miner, modelHash: identity.modelHash, precision: identity.precision, maxFlop: budget,
   })));
-  const offer = results.flatMap(result => result.status === 'fulfilled' ? result.value.offers : [])
-    .sort((a, b) => a.offer.minEscrow < b.offer.minEscrow ? -1 : a.offer.minEscrow > b.offer.minEscrow ? 1 : 0)[0];
-  return offer ?? requestMinerOffer(sdk, api, identity, settings, budget, checkEndpoint);
+  const offers = results.flatMap(result => result.status === 'fulfilled' ? result.value.offers : []);
+  if (offers.length) {
+    return [...new Map(offers.map(offer => [Buffer.from(offer.minerSignature).toString('hex'), offer])).values()]
+      .sort((a, b) => compareSignedOffers(a.offer, b.offer));
+  }
+  const offer = await requestMinerOffer(sdk, api, identity, settings, budget, checkEndpoint);
+  return offer ? [offer] : [];
 }
 
 export async function loadBurnerSigner(key) {
@@ -214,9 +253,35 @@ export async function loadBurnerSigner(key) {
   }
 }
 
+export async function tryDiscoveredOffers(candidates, options, attempt) {
+  let waiting = { noOffer: true };
+  for (const candidate of candidates) {
+    if (!options.active()) return null;
+    let journalStarted = false;
+    let result;
+    try {
+      result = await attempt(candidate, {
+        ...options, sessionOffer: candidate.sessionOffer,
+        prepare: (...args) => {
+          journalStarted = true;
+          return options.prepare(...args);
+        },
+      });
+    } catch (error) {
+      if (journalStarted || !/^MINER_(?:PROOF_[A-Z]+|MODEL_UNVERIFIED|UNREACHABLE|HTTP_\d+)$/.test(error.code ?? '')) throw error;
+      result = { noOffer: true, rejection: error };
+    }
+    if (!result || !(result.noOffer || result.needsFunds || result.feeLimited)) return result;
+    if (journalStarted) throw new TestnetError('INFERENCE_RECOVERY', 'Check the saved opening before trying another offer.');
+    if (result.rejection) options.onOfferRejected?.(candidate, result.rejection);
+    if (result.feeLimited || (!waiting.feeLimited && (result.needsFunds || !waiting.rejection))) waiting = result;
+  }
+  return { ...waiting, reported: true };
+}
+
 export async function runInference(settings, key, options) {
   const [sdk, signer] = await Promise.all([import('@flop-labs/sdk'), loadBurnerSigner(key)]);
-  const { FlopClient, runDirectSession, computeChannel, getDirectSessionDiagnostics } = sdk;
+  const { FlopClient } = sdk;
   if (accountBytes(signer.address).equals(accountBytes(settings.miner))) {
     throw new Error('Choose a miner account independent of the laptop wallet.');
   }
@@ -228,23 +293,40 @@ export async function runInference(settings, key, options) {
   try {
     const api = client.api;
     const head = await api.rpc.chain.getFinalizedHead();
-    const at = await api.at(head);
+    const [at, header] = await Promise.all([api.at(head), api.rpc.chain.getHeader(head)]);
+    const verifiedPeers = new Map();
+    const attempt = (candidate, limits) => runInferenceAttempt({ sdk, signer, api, at, header, verifiedPeers, settings: candidate, options: limits });
+    if (options.via === 'offer' && settings.sessionOffers?.length) {
+      return await tryDiscoveredOffers(settings.sessionOffers, options, attempt);
+    }
+    return await attempt(settings, options);
+  } finally {
+    await client.disconnect();
+  }
+}
+
+async function runInferenceAttempt({ sdk, signer, api, at, header, verifiedPeers, settings, options }) {
+  const { runDirectSession, computeChannel, getDirectSessionDiagnostics } = sdk;
+  try {
     const { free, escrowFloor, feeFloor } = walletFloors(await at.query.system.account(signer.address), at.consts.balances.existentialDeposit);
     const budget = options.useWalletBalance ? free - escrowFloor : flopRaw(options.cost);
     if (budget <= 0n) return { needsFunds: true };
     if (!options.useWalletBalance && free < budget + escrowFloor) return { needsFunds: true };
     const route = options.via ?? 'force';
     let identity;
-    let offer = route === 'offer' ? options.sessionOffer : null;
+    const offer = route === 'offer' ? options.sessionOffer : null;
     if (offer) {
-      if (!(await offerIsCurrent(computeChannel, api, settings.miner, budget, offer))) return { noOffer: true };
-      await options.checkEndpoint?.(settings.endpoint);
-      try {
-        identity = await verifyOfferedMiner({ computeChannel, api, at, settings, offer: offer.offer });
-      } catch (error) {
-        if (error instanceof TestnetError) throw error;
-        throw new TestnetError('MINER_UNREACHABLE', 'The miner could not prove it was ready for this signed offer.');
+      const rejection = await offerRejection(computeChannel, api, at, header, settings.miner, budget, offer);
+      if (rejection) return { noOffer: true, rejection };
+      const { modelHash, precision, enclaveKey } = offer.offer;
+      const proofKey = [settings.endpoint, settings.miner, precision, modelHash, enclaveKey, settings.advertisedModelHash].join('|');
+      if (!verifiedPeers.has(proofKey)) {
+        verifiedPeers.set(proofKey, (async () => {
+          await options.checkEndpoint?.(settings.endpoint);
+          return verifyOfferedMiner({ computeChannel, api, at, settings, offer: offer.offer });
+        })());
       }
+      identity = await verifiedPeers.get(proofKey);
     }
     const model = identity?.requestedSlug ?? settings.model;
     const chat = {
@@ -255,8 +337,13 @@ export async function runInference(settings, key, options) {
       ...(route === 'force' ? { maxDurationSeconds: 1200 } : {}) };
     const runtime = await directRuntime(config);
     identity ??= await runtime.resolveIdentity();
-    if (route === 'offer' && !offer) offer = await chooseOffer(sdk, api, identity, settings, budget, options.checkEndpoint);
-    if (route === 'offer' && !offer) return { noOffer: true };
+    if (route === 'offer' && !offer) {
+      const offers = await minerOffers(sdk, api, identity, settings, budget, options.checkEndpoint);
+      if (!offers.length) return { noOffer: true,
+        rejection: new TestnetError('MINER_NO_SIGNED_OFFER', 'No current signed terms fit this miner, model and escrow.') };
+      return await tryDiscoveredOffers(offers.map(sessionOffer => ({ ...settings, sessionOffer })), options,
+        (candidate, limits) => runInferenceAttempt({ sdk, signer, api, at, header, verifiedPeers, settings: candidate, options: limits }));
+    }
     const minimum = offer ? offer.offer.minEscrow : settings.minimum == null ? 1n : flopRaw(settings.minimum);
     const tx = api.tx.computeChannel;
     const placeholder = '0x' + '00'.repeat(32);
@@ -279,19 +366,11 @@ export async function runInference(settings, key, options) {
     const escrow = affordable >= floor && free >= fee + (feeFloor > affordable + escrowFloor ? feeFloor : affordable + escrowFloor)
       ? affordable : 0n;
     options.onQuote?.(describeEscrow(offer ? 'Signed offer' : 'Force-open', free, minimum, escrow, fee));
-    if (!escrow) return { needsFunds: true };
+    if (!escrow) return { needsFunds: true, rejection: new TestnetError('INFERENCE_FEE_WAIT',
+      'The quoted opening fee and escrow exceed this wallet’s spendable balance.') };
     if (!options.active()) return null;
     await options.checkEndpoint?.(settings.endpoint);
     await probeMiner(settings);
-    if (offer && options.singleSession && !options.sessionOffer) {
-      try {
-        await computeChannel.ready();
-        identity = await verifyOfferedMiner({ computeChannel, api, at, settings, offer: offer.offer });
-      } catch (error) {
-        if (error instanceof TestnetError) throw error;
-        throw new TestnetError('MINER_UNREACHABLE', 'The miner could not prove it was ready for this signed offer.');
-      }
-    }
     options.onReachable?.();
     if (!options.active()) return null;
     const submitter = new computeChannel.FlopChainSubmitter(api, signer, true);
@@ -301,6 +380,9 @@ export async function runInference(settings, key, options) {
     runtime.offers = async () => offer ? [offer] : [];
     const result = await runDirectSession({
       ...config, maxFlop: escrow,
+      // The journal quotes the exact signed bytes at a fresh head. A configured
+      // FLOP ceiling takes precedence over the SDK's generic multiplier heuristic.
+      ...(options.openingFeeCeiling == null ? {} : { maxFeeMultiplierRaw: 0n }),
       onVerified: (receipt, settlement) => options.verify(receipt, settlement, computeChannel.renderDirectChat(receipt, chat).content),
     }, runtime);
     const { settlement } = result;
@@ -317,9 +399,11 @@ export async function runInference(settings, key, options) {
   } catch (error) {
     if (error.code === 'INFERENCE_STOPPED') return null;
     const openingError = error.cause?.code ? error.cause : error;
-    if (openingError.code === 'INFERENCE_OPENING_FEE_LIMIT') return { feeLimited: true };
-    if (openingError.code === 'INFERENCE_FEE_WAIT') return { needsFunds: true };
-    if (['MINER_OFFER_USED', 'MINER_OFFER_EXPIRED'].includes(openingError.code)) return { noOffer: true };
+    if (['INFERENCE_OPENING_FEE_LIMIT', 'FEE_MULTIPLIER_EXCEEDED'].includes(openingError.code)) {
+      return { feeLimited: true, rejection: openingError };
+    }
+    if (openingError.code === 'INFERENCE_FEE_WAIT') return { needsFunds: true, rejection: openingError };
+    if (['MINER_OFFER_USED', 'MINER_OFFER_EXPIRED'].includes(openingError.code)) return { noOffer: true, rejection: openingError };
     if (openingError.code === 'MINER_OPEN_REJECTED') throw openingError;
     const diagnostics = getDirectSessionDiagnostics(error);
     if (!diagnostics) {
@@ -340,7 +424,5 @@ export async function runInference(settings, key, options) {
       ? 'Testnet confirmed the escrow refund. Transaction fees may still apply.'
       : `Recovery ${recovery.stage} reported ${recovery.outcome} (${recovery.code}). Review the saved channel before spending again.`);
     throw Object.assign(new TestnetError(failure.code, detail), { refunded });
-  } finally {
-    await client.disconnect();
   }
 }
