@@ -204,15 +204,20 @@ test('a discovered offer goes ahead of the directory rotation without changing t
 test('repeat signed sessions resume at the same escrow and fee ceiling after a finalized refill', async t => {
   let balance = 1026885000000000000n;
   let releaseRefill;
+  let refillRequested = false;
+  let refilled = false;
   const refill = new Promise(resolve => { releaseRefill = resolve; });
   const openings = [];
   const runner = runnerFixture(t, {
     readBalance: async () => balance,
-    preflight: async () => ({ grant: 10, cooldown: 60_000, rolloverRequiresSpend: true }),
+    preflight: async () => refilled ? { wait: 60_000, reason: 'low_balance' }
+      : { grant: 10, cooldown: 86_400_000, minimumRefillSpend: 0.425, rolloverRequiresSpend: true },
     readPaidInference: async () => null,
     submitClaim: async () => {
+      refillRequested = true;
       await refill;
       balance += 10000000000000000000n;
+      refilled = true;
       return { stage: 'finalized', grant: 10, tx: transaction };
     },
     runInference: async (miner, _key, options) => {
@@ -238,8 +243,9 @@ test('repeat signed sessions resume at the same escrow and fee ceiling after a f
   assert.equal(start.status, 200);
   await until(() => runner.view('live').stats.inferences === 1 && !runner.runs.inference.busy);
   assert.equal(runner.view('live').latestInference.minerPaid, 0.51);
+  await until(() => refillRequested);
   await runner.step('inference');
-  assert.equal(runner.view('live').inferenceRun.status, 'Waiting for funds');
+  assert.equal(runner.view('live').inferenceRun.status, 'Waiting for faucet refill');
   releaseRefill();
   await until(() => runner.view('live').stats.inferences === 2 && !runner.runs.inference.busy);
   assert.deepEqual(openings, [['offer', 0.6, 0.05], ['offer', 0.6, 0.05]]);
@@ -382,5 +388,5 @@ test('a recovery payment must match the original channel in a finalized block', 
   assert.equal(await verifyMinerSettlement(api, channel, 11, '10000000000000000'), null);
   assert.equal(await verifyMinerSettlement(api, transaction, 9, '10000000000000000'), null);
   assert.deepEqual(await verifyMinerSettlement(api, channel, 9, '10000000000000000'),
-    { spent: 0.0095, minerPaid: 0.0085, channel, tx: transaction });
+    { spent: 0.0095, minerPaid: 0.0085, minerPaidRaw: '8500000000000000', channel, tx: transaction });
 });

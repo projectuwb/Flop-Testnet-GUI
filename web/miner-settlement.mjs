@@ -18,7 +18,9 @@ async function terminalAt(api, hash, channel, escrow, events) {
   const maximum = BigInt(escrow);
   if (minerPaid < 0n || burned < 0n || minerPaid + burned > maximum) return null;
   const spent = terminal.event.data[4]?.isTrue ? maximum : minerPaid + burned;
-  return { spent: Number(spent) / 1e18, minerPaid: Number(minerPaid) / 1e18, channel, tx };
+  const timestamp = block.extrinsics.find(extrinsic => extrinsic.method?.section === 'timestamp' && extrinsic.method.method === 'set');
+  return { spent: Number(spent) / 1e18, minerPaid: Number(minerPaid) / 1e18, minerPaidRaw: String(minerPaid), channel, tx,
+    ...(timestamp ? { settledAt: Number(timestamp.method.args[0].toString()) } : {}) };
 }
 
 export async function verifyMinerSettlement(api, channel, height, escrow) {

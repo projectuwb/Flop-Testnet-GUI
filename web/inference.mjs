@@ -408,6 +408,7 @@ async function runInferenceAttempt({ sdk, signer, api, at, header, verifiedPeers
     }
     const spent = settlement.cooperative ? escrow : payouts;
     return { spent: Number(spent) / Number(FLOP), minerPaid: Number(settlement.minerPaid) / Number(FLOP),
+      minerPaidRaw: String(settlement.minerPaid),
       channel: '0x' + Buffer.from(result.channelId).toString('hex'), tx: result.settleTx, output: result.reply };
   } catch (error) {
     if (error.code === 'INFERENCE_STOPPED') return null;

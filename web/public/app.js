@@ -183,6 +183,7 @@ const statusHelp = {
   'Waiting for a miner': 'No eligible miner was ready. The app will refresh its checks and try again.',
   'Waiting for a signed offer': 'The runner will check again for signed miner terms within your escrow budget.',
   'Waiting for lower fees': 'The runner will retry when it can check a new quote within your opening-fee ceiling.',
+  'Waiting for faucet refill': 'This wallet has met the finalized miner payment minimum. Repeat signed sessions resume when the refill arrives.',
   'Runtime update required': 'The installed SDK cannot sign on the current Testnet runtime. Install a compatible FLOP Console update. Claims and balance checks can continue.',
   'Checking miner settlement': 'The app is checking the original channel. It can choose a replacement after a confirmed settlement or refund.',
   'Balance too low': 'Inference stopped because the finalized wallet balance could not cover another session at this cap. After funding the wallet, you can start inference again.',

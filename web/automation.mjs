@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { inferenceSettings, probeMiner, runInference } from './inference.mjs';
 import { createGateway, gatewayCredential } from './gateway.mjs';
 import { readFinalizedGrant } from './claim-proof.mjs';
-import { readPaidInference } from './claim-conditions.mjs';
+import { readPaidInference, refillSpend } from './claim-conditions.mjs';
 import { checkPublicMinerHost, MinerDirectory } from './miner-directory.mjs';
 import { readMinerSettlement } from './miner-settlement.mjs';
 import { flopMicros, flopRaw, MICROS_PER_FLOP } from './inference-budget.mjs';
@@ -18,6 +18,7 @@ import {
 
 const RETRY_PENDING = 60_000;
 const RETRY_STATUS_MAX = 300_000;
+const RETRY_OPENING_FEE = 30_000;
 const RETRY_ENROLLMENT = 300_000;
 const FINALITY_CHECK_LIMIT = 10;
 const SETTLEMENT_CHECK_INTERVAL = 300_000;
@@ -488,9 +489,10 @@ export class Automation {
     run.pendingChecks = 0;
     delete claim.request;
     claim.grantConfirmedAt = result.confirmedAt ?? Date.now();
-    const cooldown = result.cooldown ?? request.cooldown;
+    const cooldown = request.rolloverRequiresSpend ? 0 : result.cooldown ?? request.cooldown;
     claim.next = cooldown === undefined ? Date.now() + RETRY_STATUS_MAX : claim.grantConfirmedAt + cooldown;
     claim.grantRemaining = grant;
+    claim.refillPayments = (claim.refillPayments ?? []).filter(payment => payment.at > claim.grantConfirmedAt);
     delete claim.condition;
     delete claim.spendProofsChecked;
     delete claim.spendCheckedAfterGrant;
@@ -498,14 +500,14 @@ export class Automation {
     this.balanceRevision++;
     run.issue = null;
     run.issueCode = null;
-    run.status = run.active ? 'Cooling down' : 'Stopped';
+    run.status = run.active ? (request.rolloverRequiresSpend ? 'Waiting for qualifying spend' : 'Cooling down') : 'Stopped';
     this.report('claim', 'done', 'Faucet accepted the signed claim.');
     const detail = `${source} a grant of ${grant} test FLOP.`;
     this.report('finality', 'done', detail);
     this.record('live', 'success', detail, s => { s.claims++; s.received += grant; }, tx);
     this.schedule('live', Math.max(0, claim.next - Date.now()));
     const inference = this.runs.inference;
-    if (inference.active && ['Waiting for funds', 'Waiting for a signed offer'].includes(inference.status)) {
+    if (inference.active && ['Waiting for funds', 'Waiting for a signed offer', 'Waiting for faucet refill'].includes(inference.status)) {
       this.schedule('inference', 0);
     }
   }
@@ -719,7 +721,8 @@ export class Automation {
     const run = this.runs[mode];
     clearTimeout(run.timer);
     Object.assign(run, { active: false, status: run.busy ? 'Stopping' : status, due: null, stoppedStatus: status });
-    if (mode === 'live' && this.runs.inference.active && this.runs.inference.status === 'Waiting for funds') this.schedule('inference', 0);
+    if (mode === 'live' && this.runs.inference.active &&
+        ['Waiting for funds', 'Waiting for faucet refill'].includes(this.runs.inference.status)) this.schedule('inference', 0);
   }
 
   schedule(mode, delay) {
@@ -832,6 +835,17 @@ export class Automation {
     const { route, resume, manual, drain, cap, costMicros, budgetMicros } = run.options;
     if (resume || claim.gatewayRequest) return this.reconcileGateway(run, claim);
     if (claim.inference) return this.reconcileMiner(run, claim);
+    const refillAfter = claim.grantConfirmedAt ?? claim.condition?.after;
+    if (run.options.repeatSigned && this.runs.live.active && Number.isFinite(refillAfter) &&
+        Number.isFinite(claim.minimumRefillSpend) && refillSpend(claim, refillAfter, [], claim.minimumRefillSpend)) {
+      const message = 'The wallet has a finalized miner payment that meets the refill spend minimum. Waiting for the faucet.';
+      run.status = 'Waiting for faucet refill';
+      run.issue = message;
+      run.issueCode = null;
+      this.report('inference', 'waiting', message);
+      this.schedule('inference', RETRY_PENDING);
+      return;
+    }
     run.openingFeeQuote = null;
     if (route === 'direct' && !manual && this.testnetRuntime?.state.status === 'update_required') {
       const runtime = await this.testnetRuntime.check();
@@ -909,18 +923,18 @@ export class Automation {
     const detail = ceiling == null ? 'The FLOP SDK flagged a high fee multiplier. Waiting for a lower quote.'
       : quote ? `The opening fee quote for ${quote.miner} is ${quote.fee} test FLOP. Your ceiling is ${ceiling} test FLOP.`
       : `The estimated opening fee exceeds your ${ceiling} test FLOP ceiling. Waiting for a lower quote.`;
-    this.waitForOpening(run, 'Waiting for lower fees', 'INFERENCE_OPENING_FEE_LIMIT', detail);
+    this.waitForOpening(run, 'Waiting for lower fees', 'INFERENCE_OPENING_FEE_LIMIT', detail, RETRY_OPENING_FEE);
     return true;
   }
 
-  waitForOpening(run, status, code, detail) {
+  waitForOpening(run, status, code, detail, delay = RETRY_STATUS_MAX) {
     run.status = status;
     run.issue = detail;
     run.issueCode = code;
     this.traceInference(run, status, detail, { code });
     this.report('inference', 'waiting', detail, code);
     if (run.options.manual) this.stopWorkflow('inference', 'Needs attention');
-    else this.schedule('inference', RETRY_STATUS_MAX);
+    else this.schedule('inference', delay);
   }
 
   async tryMiners(run, claim) {
@@ -1120,7 +1134,8 @@ export class Automation {
 
   async liveStep(run) {
     const claim = this.claim;
-    if (claim.next && claim.next > Date.now() && !claim.request?.signature) {
+    // Respect actual faucet backoff. Recheck an older, locally inferred grant cooldown against current rules.
+    if (claim.next > Date.now() && !claim.request?.signature && (claim.condition || !claim.grantConfirmedAt)) {
       const quota = claim.condition?.kind === 'quota';
       run.status = claim.condition?.code === 'faucet_busy' ? 'Waiting for faucet' : quota ? 'Waiting for quota' : 'Cooling down';
       run.issue = claim.condition?.message ?? 'Waiting for the faucet cooldown to end.';
@@ -1129,7 +1144,6 @@ export class Automation {
       this.schedule('live', claim.next - Date.now());
       return;
     }
-    if (claim.condition?.kind === 'spend' && !claim.request?.signature && !(await this.checkSpendCondition(run, claim))) return;
     if (!run.active) return;
     const reconciling = !!(claim.request?.signature && (claim.request.submitted || claim.request.reportedPending));
     run.status = reconciling ? 'Checking finality' : 'Verifying faucet';
@@ -1155,6 +1169,10 @@ export class Automation {
       return;
     }
     if (!run.active) return;
+    if (Number.isFinite(availability.minimumRefillSpend) && claim.minimumRefillSpend !== availability.minimumRefillSpend) {
+      claim.minimumRefillSpend = availability.minimumRefillSpend;
+      this.save();
+    }
     if (availability.wait) {
       const message = availability.message || 'The faucet is temporarily closed.';
       if (run.issue !== message) this.record('live', 'info', message);
@@ -1165,7 +1183,9 @@ export class Automation {
       this.schedule('live', availability.wait);
       return;
     }
-    if (!claim.request && claim.grantConfirmedAt && Number.isSafeInteger(availability.cooldown)) {
+    if (claim.condition?.kind === 'spend' && !claim.request?.signature &&
+        (!(await this.checkSpendCondition(run, claim)) || !run.active)) return;
+    if (!claim.request && claim.grantConfirmedAt && !availability.rolloverRequiresSpend && Number.isSafeInteger(availability.cooldown)) {
       const next = claim.grantConfirmedAt + availability.cooldown;
       if (next > Date.now()) {
         claim.next = next;
@@ -1179,7 +1199,8 @@ export class Automation {
       }
     }
     if (!claim.request && claim.grantConfirmedAt && availability.rolloverRequiresSpend &&
-        !(claim.spendCheckedAfterGrant === claim.grantConfirmedAt) && !(claim.paidInference?.at > claim.grantConfirmedAt)) {
+        !(claim.spendCheckedAfterGrant === claim.grantConfirmedAt && !Number.isFinite(claim.minimumRefillSpend)) &&
+        !refillSpend(claim, claim.grantConfirmedAt, [], claim.minimumRefillSpend)) {
       claim.condition = { kind: 'spend', code: 'agent_spend_missing', after: claim.grantConfirmedAt,
         message: 'FLOP requires a finalized inference payment from this wallet before a refill.' };
       this.save();
@@ -1188,7 +1209,8 @@ export class Automation {
     if (!claim.request) {
       const nonce = String(Math.max(Date.now(), Number(claim.lastNonce ?? 0) + 1));
       claim.request = { address: this.address, nonce, grant: availability.grant, cooldown: availability.cooldown,
-        asyncClaims: availability.asyncClaims === true, minimumRefillSpend: availability.minimumRefillSpend };
+        asyncClaims: availability.asyncClaims === true, minimumRefillSpend: availability.minimumRefillSpend,
+        rolloverRequiresSpend: availability.rolloverRequiresSpend === true };
       claim.lastNonce = nonce;
       this.save();
     }
@@ -1211,7 +1233,7 @@ export class Automation {
     this.report(resuming ? 'finality' : 'claim', 'working',
       resuming ? 'Checking the original signed request' : 'Sending the signed claim to the faucet');
     request.submitted = true;
-    const spendProof = claim.paidInference;
+    const spendProof = refillSpend(claim, claim.grantConfirmedAt ?? 0, [], claim.minimumRefillSpend);
     this.save();
     run.lastClaimCheck = Date.now();
     const result = await this.upstream.submitClaim(request);
@@ -1273,12 +1295,12 @@ export class Automation {
     if (result.stage === 'condition' || result.stage === 'cooldown') {
       const kind = result.kind ?? 'cooldown';
       const walletWindow = kind === 'quota' && /^(agent|address|ip)_/.test(result.code);
-      const cooldownRemaining = Number.isSafeInteger(request.cooldown) && claim.grantConfirmedAt
+      const cooldownRemaining = !request.rolloverRequiresSpend && Number.isSafeInteger(request.cooldown) && claim.grantConfirmedAt
         ? Math.max(0, claim.grantConfirmedAt + request.cooldown - Date.now()) : 0;
       const delay = result.delay || (walletWindow ? 86_400_000 : Math.max(cooldownRemaining, RETRY_STATUS_MAX));
       const consumed = claim.spendProofsChecked ?? [];
       const after = claim.grantConfirmedAt ?? 0;
-      const minimum = availability.minimumRefillSpend ?? request.minimumRefillSpend;
+      const minimum = availability.minimumRefillSpend ?? request.minimumRefillSpend ?? claim.minimumRefillSpend;
       const retryPaid = kind === 'spend' && spendProof?.finalized === true && spendProof.at > after &&
         Number.isFinite(minimum) && spendProof.minerPaid >= minimum;
       let spendDelay = result.delay ?? 0;
@@ -1310,8 +1332,7 @@ export class Automation {
   async checkSpendCondition(run, claim) {
     const condition = claim.condition;
     const ignored = condition.ignored ?? [];
-    const usable = proof => proof?.at > condition.after && !ignored.includes(proof.id);
-    let proof = claim.paidInference;
+    let proof = refillSpend(claim, condition.after, ignored, claim.minimumRefillSpend);
     run.status = 'Waiting for qualifying spend';
     let detail = condition.message;
     if (condition.notBefore > Date.now()) {
@@ -1321,27 +1342,38 @@ export class Automation {
       this.schedule('live', condition.notBefore - Date.now());
       return false;
     }
-    if (!usable(proof)) {
+    if (!proof) {
       try {
-        proof = await this.upstream.readPaidInference?.(this.address, condition.after, ignored);
+        const payments = await this.upstream.readPaidInference?.(this.address, condition.after, ignored);
+        if (payments?.length) {
+          this.rememberRefillPayments(claim, payments);
+          this.save();
+        }
       } catch (error) {
         detail += ' ' + error.message;
       }
-      if (usable(claim.paidInference)) proof = claim.paidInference;
+      proof = refillSpend(claim, condition.after, ignored, claim.minimumRefillSpend);
     }
     if (!run.active) return false;
-    if (!usable(proof)) {
+    if (!proof) {
       run.issue = detail;
       run.issueCode = condition.code;
       this.report('claim', 'waiting', detail, condition.code);
       this.schedule('live', SETTLEMENT_CHECK_INTERVAL);
       return false;
     }
-    claim.paidInference = proof;
     if (claim.grantConfirmedAt) claim.spendCheckedAfterGrant = claim.grantConfirmedAt;
     delete claim.condition;
     this.record('live', 'info', 'Found a finalized inference payment. Checking faucet eligibility.');
     return true;
+  }
+
+  rememberRefillPayments(claim, payments) {
+    const byId = new Map((claim.refillPayments ?? []).map(payment => [payment.id, payment]));
+    for (const payment of payments) {
+      if (payment.at > (claim.grantConfirmedAt ?? 0)) byId.set(payment.id, payment);
+    }
+    claim.refillPayments = [...byId.values()];
   }
 
   clearFailedOpen(claim, intent) {
@@ -1439,8 +1471,9 @@ export class Automation {
     run.issueCode = null;
     if (verified) run.sessions++;
     if ((result.minerPaid ?? result.spent) > 0) {
-      claim.paidInference = { id: result.channel ?? result.tx, at: Date.now(),
-        ...(result.minerPaid === undefined ? {} : { minerPaid: result.minerPaid, finalized: true }) };
+      claim.paidInference = { id: result.channel ?? result.tx, at: result.settledAt ?? Date.now(),
+        ...(result.minerPaid === undefined ? {} : { minerPaid: result.minerPaid, minerPaidRaw: result.minerPaidRaw, finalized: true }) };
+      this.rememberRefillPayments(claim, [claim.paidInference]);
       if (verified) {
         claim.provenMiners ??= {};
         claim.provenMiners[miner.miner] = { at: claim.paidInference.at, tx: result.tx };
@@ -1448,7 +1481,7 @@ export class Automation {
         claim.lastPaidMiner = { miner: miner.miner, label: miner.label ?? miner.model, at: claim.paidInference.at, tx: result.tx,
           spent: result.spent, minerPaid: result.minerPaid };
       }
-      if (claim.condition?.kind === 'spend') this.schedule('live', 0);
+      if (claim.condition?.kind === 'spend' || (claim.grantConfirmedAt && !claim.condition)) this.schedule('live', 0);
     }
     this.balanceRevision++;
     this.report('receipt', 'done', 'Wallet-funded inference settled.');

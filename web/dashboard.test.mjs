@@ -297,6 +297,29 @@ test('the faucet can recheck the same qualifying finalized payment after an inde
   assert.notEqual(submitted[0], submitted[1]);
 });
 
+test('a legacy grant timer does not delay a refill after cumulative finalized miner payments', async t => {
+  const submitted = [];
+  const now = Date.now();
+  const earlier = { id: '0x' + '1'.repeat(64), at: now - 4_000, minerPaidRaw: '255000000000000000', finalized: true };
+  const latest = { id: TX, at: now - 2_000, minerPaidRaw: '170000000000000000', finalized: true };
+  const { runner } = fixture(t, {
+    preflight: async () => ({ grant: 1, cooldown: 86_400_000, minimumRefillSpend: 0.425, rolloverRequiresSpend: true }),
+    readPaidInference: async () => [latest, earlier],
+    submitClaim: async request => {
+      submitted.push(request);
+      return { stage: 'finalized', tx: TX, grant: 10, cooldown: 86_400_000, confirmedAt: now };
+    },
+  });
+  runner.createBurner();
+  Object.assign(runner.claim, { grantConfirmedAt: now - 10_000, next: now + 86_000_000, paidInference: latest });
+  runner.startWorkflows('claims');
+  await until(() => runner.view('live').stats.received === 10);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].rolloverRequiresSpend, true);
+  assert.equal(runner.claim.next, now);
+  assert.deepEqual(runner.claim.refillPayments, []);
+});
+
 test('a quota refusal keeps its retry time after restarting the dashboard', async t => {
   let posts = 0;
   const upstream = {
@@ -325,15 +348,21 @@ test('faucet conditions are definitive even on conflict, and indexed payments mu
   assert.equal(result.stage, 'condition');
   assert.equal(result.kind, 'spend');
   const wallet = burnerAddress(makeKey());
+  const miner = burnerAddress(makeKey());
   const at = Date.now() - 1000;
-  const paid = { channelId: TX, agentAddress: wallet, paymentStatus: 'PAID', status: 'Settled', updatedAt: new Date(at).toISOString() };
+  const paid = { channelId: TX, agentAddress: wallet, miner, paymentStatus: 'PAID', status: 'Settled',
+    observationHead: 'finalized', minerPaid: '425000000000000000', settlement: { event: 'computeChannel.Settled', timestamp: at } };
   const fetcher = async () => Response.json({ items: [
     { ...paid, channelId: '0x' + 'f'.repeat(64), agentAddress: burnerAddress(makeKey()) },
-    { ...paid, channelId: '0x' + 'b'.repeat(64), paymentStatus: 'REFUNDED' }, paid,
+    { ...paid, channelId: '0x' + 'b'.repeat(64), paymentStatus: 'REFUNDED' },
+    { ...paid, channelId: '0x' + 'c'.repeat(64), observationHead: 'best' },
+    { ...paid, channelId: '0x' + 'd'.repeat(64), miner: wallet }, paid,
   ] });
-  assert.deepEqual(await readPaidInference(wallet, at - 1, [], fetcher), { id: TX, at });
-  assert.equal(await readPaidInference(wallet, at, [], fetcher), null);
-  assert.equal(await readPaidInference(wallet, at - 1, [TX], fetcher), null);
+  assert.deepEqual(await readPaidInference(wallet, at - 1, [], fetcher), [
+    { id: TX, at, minerPaidRaw: '425000000000000000', finalized: true },
+  ]);
+  assert.deepEqual(await readPaidInference(wallet, at, [], fetcher), []);
+  assert.deepEqual(await readPaidInference(wallet, at - 1, [TX], fetcher), []);
 });
 
 test('a manual direct request shows verified output before counting the wallet settlement', async t => {

@@ -193,6 +193,10 @@ export async function preflight(reconciling = false, report = () => {}, fetcher 
     wait: Math.max(STATUS_FALLBACK, faucet.delay),
     reason: 'stale_limits', message: 'FLOP returned an out-of-date faucet status. Waiting for a fresh reading.',
   };
+  const minimum = faucet.agent.minimumRefillSpendFlop;
+  const minimumRefillSpend = (typeof minimum === 'string' && /^\d+(\.\d+)?$/.test(minimum)) || typeof minimum === 'number'
+    ? Number(minimum) : NaN;
+  const spendLimit = Number.isFinite(minimumRefillSpend) && minimumRefillSpend >= 0 ? { minimumRefillSpend } : {};
   if (faucet.status !== 'open') {
     const messages = {
       daily_cap_reached: 'The faucet has reached its shared rolling 24-hour quota.',
@@ -201,6 +205,7 @@ export async function preflight(reconciling = false, report = () => {}, fetcher 
     };
     const next = faucet.status === 'daily_cap_reached' ? Date.parse(faucet.dailyCap?.nextFreeAt) : NaN;
     return {
+      ...spendLimit,
       wait: Math.max(Number.isFinite(next) ? Math.max(next - Date.now(), MIN_CAP_RECHECK) : (faucet.delay || STATUS_FALLBACK), faucet.delay),
       reason: typeof faucet.status === 'string' && /^[a-z0-9_-]{1,48}$/.test(faucet.status) ? faucet.status : 'unknown',
       message: messages[faucet.status] ?? 'FLOP is currently reporting the faucet closed to new claims.',
@@ -216,11 +221,8 @@ export async function preflight(reconciling = false, report = () => {}, fetcher 
   }
   const cooldown = cooldownMs(faucet.agent.cooldownSeconds);
   if (cooldown === undefined) throw new TestnetError('FAUCET_COOLDOWN_UNVERIFIED', 'FLOP did not report a valid claim cooldown in the current testnet limits.');
-  const minimum = faucet.agent.minimumRefillSpendFlop;
-  const minimumRefillSpend = (typeof minimum === 'string' && /^\d+(\.\d+)?$/.test(minimum)) || typeof minimum === 'number'
-    ? Number(minimum) : NaN;
   return { grant, cooldown, ...(faucet.asyncClaims ? { asyncClaims: true } : {}),
-    ...(Number.isFinite(minimumRefillSpend) && minimumRefillSpend >= 0 ? { minimumRefillSpend } : {}),
+    ...spendLimit,
     rolloverRequiresSpend: faucet.agent.rolloverRequiresSpend === true };
 }
 
