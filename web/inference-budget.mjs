@@ -1,5 +1,6 @@
 export const MICROS_PER_FLOP = 1_000_000;
 const RAW_PER_MICRO = 10n ** 12n;
+const RAW_PER_FLOP = 10n ** 18n;
 
 export function flopMicros(value) {
   if (typeof value === 'number') {
@@ -15,6 +16,12 @@ export function flopRaw(value) {
   const micros = flopMicros(value);
   if (!Number.isSafeInteger(micros) || micros <= 0) throw new Error('Invalid test FLOP limit.');
   return BigInt(micros) * RAW_PER_MICRO;
+}
+
+export function formatFlopRaw(raw) {
+  const value = BigInt(raw);
+  const fraction = String(value % RAW_PER_FLOP).padStart(18, '0').replace(/0+$/, '');
+  return String(value / RAW_PER_FLOP) + (fraction ? '.' + fraction : '');
 }
 
 export async function availableEscrow(free, reserve, minimum, openingFee, recoveryFee) {

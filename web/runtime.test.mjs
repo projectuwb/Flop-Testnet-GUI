@@ -144,10 +144,13 @@ test('a signed-offer open journals its exact channel and requires only the openi
   block = 32n;
   free = 679n;
   await assert.rejects(submit('computeChannel', 'openChannelWithProfiledOffer', args), { code: 'INFERENCE_FEE_WAIT' });
-  free = 2_000_000_000_000n;
   openingFee = 1_000_000_000_001n;
-  await assert.rejects(submit('computeChannel', 'openChannelWithProfiledOffer', args), { code: 'INFERENCE_OPENING_FEE_LIMIT' });
+  await assert.rejects(submit('computeChannel', 'openChannelWithProfiledOffer', args), {
+    code: 'INFERENCE_OPENING_FEE_LIMIT',
+    message: /opening fee quote of 0\.000001000000000001 test FLOP/,
+  });
   assert.deepEqual(events, ['saved', 'sent']);
+  free = 2_000_000_000_000n;
   openingFee--;
   await submit('computeChannel', 'openChannelWithProfiledOffer', args);
   assert.deepEqual(events, ['saved', 'sent', 'saved', 'sent']);

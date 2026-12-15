@@ -1,7 +1,7 @@
 import { createPrivateKey } from 'node:crypto';
 import { isIP } from 'node:net';
-import { accountBytes, GENESIS, RPC, TestnetError } from './testnet.mjs';
-import { availableEscrow, flopRaw, describeEscrow, walletFloors } from './inference-budget.mjs';
+import { accountBytes, GENESIS, RPC, TestnetError, testnetRpcDisconnected } from './testnet.mjs';
+import { availableEscrow, flopRaw, describeEscrow, formatFlopRaw, walletFloors } from './inference-budget.mjs';
 import { compareSignedOffers, mailbox, mesh, sdkModule } from './signed-offer-discovery.mjs';
 
 const FLOP = 10n ** 18n;
@@ -18,8 +18,12 @@ const prompts = [
   'List three ways to reduce unnecessary power use on a laptop.',
 ];
 
-function aboveOpeningCeiling(fee, ceiling) {
-  return ceiling != null && fee > (ceiling === 0 ? 0n : flopRaw(ceiling));
+function openingFeeLimit(fee, ceiling) {
+  if (ceiling != null && fee > (ceiling === 0 ? 0n : flopRaw(ceiling))) {
+    const openingFee = formatFlopRaw(fee);
+    return Object.assign(new TestnetError('INFERENCE_OPENING_FEE_LIMIT',
+      `The opening fee quote of ${openingFee} test FLOP exceeds your ${ceiling} test FLOP ceiling.`), { openingFee });
+  }
 }
 
 export function inferenceSettings(body) {
@@ -91,10 +95,9 @@ export function journaledOpening({ sdk, api, signer, settings, options, minimum,
       const fee = BigInt(quote.partialFee.toString());
       const amount = escrow + escrowFloor;
       const needed = fee + (fee > 0n && feeFloor > amount ? feeFloor : amount);
-      options.onQuote?.(describeEscrow(prefix, free, minimum, free < needed ? 0n : escrow, fee));
-      if (aboveOpeningCeiling(fee, options.openingFeeCeiling)) {
-        throw new TestnetError('INFERENCE_OPENING_FEE_LIMIT', 'The latest opening fee quote exceeds the configured ceiling.');
-      }
+      const feeLimit = openingFeeLimit(fee, options.openingFeeCeiling);
+      options.onQuote?.(describeEscrow(prefix, free, minimum, feeLimit || free < needed ? 0n : escrow, fee));
+      if (feeLimit) throw feeLimit;
       if (free < needed) throw new TestnetError('INFERENCE_FEE_WAIT', prefix + ' and its latest opening fee exceed the finalized balance.');
     });
     if (!options.active()) throw new TestnetError('INFERENCE_STOPPED', 'Runner stopped before opening the channel.');
@@ -116,6 +119,7 @@ export function journaledOpening({ sdk, api, signer, settings, options, minimum,
 async function requestMinerOffer({ computeChannel }, api, identity, settings, budget, checkEndpoint) {
   await checkEndpoint?.(settings.endpoint);
   const { cappedOfferText, offerFromRow } = await sdkModule('compute-channel/offer-row');
+  let signed;
   try {
     const response = await fetch(settings.endpoint.replace(/\/$/, '') + '/session/offer', {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
@@ -126,14 +130,14 @@ async function requestMinerOffer({ computeChannel }, api, identity, settings, bu
     }
     const body = await cappedOfferText(response, 32_768);
     if (!body) return null;
-    const signed = offerFromRow(JSON.parse(body));
+    signed = offerFromRow(JSON.parse(body));
     if (!Buffer.from(identity.modelHash).equals(signed.offer.modelHash) || signed.offer.precision !== identity.precision) return null;
-    const head = await api.rpc.chain.getFinalizedHead();
-    const [at, header] = await Promise.all([api.at(head), api.rpc.chain.getHeader(head)]);
-    return await offerRejection(computeChannel, api, at, header, settings.miner, budget, signed) ? null : signed;
   } catch {
     return null;
   }
+  const head = await api.rpc.chain.getFinalizedHead();
+  const [at, header] = await Promise.all([api.at(head), api.rpc.chain.getHeader(head)]);
+  return await offerRejection(computeChannel, api, at, header, settings.miner, budget, signed) ? null : signed;
 }
 
 export async function offerRejection(computeChannel, api, at, header, address, budget, { offer, minerSignature }) {
@@ -236,6 +240,10 @@ async function minerOffers(sdk, api, identity, settings, budget, checkEndpoint) 
       .sort((a, b) => compareSignedOffers(a.offer, b.offer));
   }
   const offer = await requestMinerOffer(sdk, api, identity, settings, budget, checkEndpoint);
+  if (!offer) {
+    const disconnect = results.find(result => result.status === 'rejected' && testnetRpcDisconnected(result.reason));
+    if (disconnect) throw disconnect.reason;
+  }
   return offer ? [offer] : [];
 }
 
@@ -360,14 +368,19 @@ async function runInferenceAttempt({ sdk, signer, api, at, header, verifiedPeers
     };
     const feeFor = async amount => BigInt((await opening(amount).paymentInfo(signer)).partialFee.toString());
     const floor = minimum > 0n ? minimum : 1n;
-    const fee = await feeFor(options.useWalletBalance ? floor : budget);
     const affordable = options.useWalletBalance
       ? await availableEscrow(free, escrowFloor, floor, feeFor, 0n) : budget;
+    const quoteEscrow = options.useWalletBalance && affordable < floor ? floor : affordable;
+    const fee = await feeFor(quoteEscrow);
     const escrow = affordable >= floor && free >= fee + (feeFloor > affordable + escrowFloor ? feeFloor : affordable + escrowFloor)
       ? affordable : 0n;
     options.onQuote?.(describeEscrow(offer ? 'Signed offer' : 'Force-open', free, minimum, escrow, fee));
-    if (!escrow) return { needsFunds: true, rejection: new TestnetError('INFERENCE_FEE_WAIT',
-      'The quoted opening fee and escrow exceed this wallet’s spendable balance.') };
+    if (!escrow) {
+      const feeLimit = openingFeeLimit(fee, options.openingFeeCeiling);
+      if (feeLimit) return { feeLimited: true, rejection: feeLimit };
+      return { needsFunds: true, rejection: new TestnetError('INFERENCE_FEE_WAIT',
+        'The quoted opening fee and escrow exceed this wallet’s spendable balance.') };
+    }
     if (!options.active()) return null;
     await options.checkEndpoint?.(settings.endpoint);
     await probeMiner(settings);
@@ -423,6 +436,6 @@ async function runInferenceAttempt({ sdk, signer, api, at, header, verifiedPeers
     const detail = `Direct miner ${failure.stage} failed (${failure.code}). ` + (refunded
       ? 'Testnet confirmed the escrow refund. Transaction fees may still apply.'
       : `Recovery ${recovery.stage} reported ${recovery.outcome} (${recovery.code}). Review the saved channel before spending again.`);
-    throw Object.assign(new TestnetError(failure.code, detail), { refunded });
+    throw Object.assign(new TestnetError(failure.code, detail), { refunded, cause: error });
   }
 }

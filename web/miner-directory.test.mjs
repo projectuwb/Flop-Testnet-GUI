@@ -272,19 +272,23 @@ test('one signed session stops after a recovered refund even when restarted in c
 test('an uncertain channel blocks rotation until the original refund is finalized', async t => {
   const tried = [];
   let refunded = false;
+  const opening = { tx: transaction, birth: 100, expires: 164 };
   const runner = runnerFixture(t, {
     runInference: async (entry, _key, { prepare }) => {
       tried.push(entry.label);
       if (tried.length === 1) {
-        await prepare({ channelId: channel, miner: entry.miner, model: entry.model });
-        throw new Error('Connection lost after submission.');
+        await prepare({ channelId: channel, miner: entry.miner, model: entry.model }, opening.birth, opening);
+        throw new Error('Connection lost after submission.', {
+          cause: new Error('disconnected from wss://testnet.flop.network/: 1006:: Abnormal Closure'),
+        });
       }
       await prepare({ channelId: '0x' + 'c'.repeat(64), miner: entry.miner, model: entry.model });
       assert.equal(runner.view('live').latestInference.tx, undefined);
       return { spent: 0.01, minerPaid: 0.005, tx: '0x' + 'd'.repeat(64) };
     },
-    readMinerSettlement: async intent => {
+    readMinerSettlement: async (intent, options) => {
       assert.equal(intent.channelId, channel);
+      assert.deepEqual(options.opening, opening);
       return refunded ? { refunded: true, tx: transaction } : null;
     },
   });
@@ -300,6 +304,41 @@ test('an uncertain channel blocks rotation until the original refund is finalize
   assert.deepEqual(tried, ['edge-01', 'edge-02']);
 });
 
+test('repeat signed sessions back off after an RPC disconnect before saving an opening', async t => {
+  let attempts = 0;
+  const disconnects = [
+    'disconnected from wss://testnet.flop.network/: 1006:: Abnormal Closure',
+    'WebSocket is not connected\nFailed WS Request: {"method":"state_call","params":["TransactionPaymentApi_query_info","0xfeedface"]}',
+  ];
+  const runner = runnerFixture(t, {
+    runInference: async (miner, _key, { via, cost, openingFeeCeiling, prepare }) => {
+      assert.deepEqual([via, cost, openingFeeCeiling], ['offer', 0.6, 0.05]);
+      const disconnect = disconnects[attempts++];
+      if (disconnect) throw new Error(disconnect);
+      await prepare({ channelId: channel, miner: miner.miner, escrow: '600000000000000000' });
+      return { spent: 0.6, minerPaid: 0.51, tx: transaction };
+    },
+    readMinerSettlement: async () => assert.fail('There is no saved opening to reconcile'),
+  });
+  runner.startWorkflows('inference', { route: 'direct', repeatSigned: true, cost: 0.6, openingFeeCeiling: 0.05 });
+  await until(() => runner.view('live').inferenceRun.status === 'Waiting for testnet');
+  const waiting = runner.view('live');
+  assert.equal(waiting.inferenceRun.active, true);
+  assert.equal(waiting.inferenceRun.issueCode, 'INFERENCE_RPC_UNREACHABLE');
+  assert.ok(waiting.inferenceRun.due > Date.now());
+  assert.equal(waiting.inferenceHold, null);
+  assert.equal(attempts, 1);
+  await runner.step('inference');
+  const quoteDisconnect = runner.view('live');
+  assert.equal(quoteDisconnect.inferenceRun.status, 'Waiting for testnet');
+  assert.equal(quoteDisconnect.inferenceRun.issue, 'The connection to the FLOP Testnet RPC dropped.');
+  assert.ok(quoteDisconnect.inferenceRun.due > Date.now());
+  assert.equal(quoteDisconnect.inferenceHold, null);
+  assert.doesNotMatch(JSON.stringify(quoteDisconnect), /Failed WS Request|feedface/);
+  await runner.step('inference');
+  assert.equal(runner.view('live').latestInference.minerPaid, 0.51);
+});
+
 test('signed-offer-only policy persists and retries without opening through force', async t => {
   const attempts = [];
   let highFee = false;
@@ -308,7 +347,9 @@ test('signed-offer-only policy persists and retries without opening through forc
       attempts.push(via);
       assert.equal(via, 'offer');
       assert.equal(openingFeeCeiling, 0.5);
-      return highFee ? { feeLimited: true } : { noOffer: true };
+      if (!highFee) return { noOffer: true };
+      const rejection = new TestnetError('INFERENCE_OPENING_FEE_LIMIT', 'The opening fee quote exceeds the ceiling.');
+      return { feeLimited: true, rejection: Object.assign(rejection, { openingFee: '1.149540306' }) };
     },
   });
   const policy = { signedOffersOnly: false, openingFeeCeiling: 0.5 };
@@ -324,6 +365,7 @@ test('signed-offer-only policy persists and retries without opening through forc
   await runner.step('inference');
   assert.equal(runner.view('live').inferenceRun.status, 'Waiting for lower fees');
   assert.equal(runner.view('live').inferenceRun.active, true);
+  assert.match(runner.view('live').inferenceRun.issue, /1\.149540306 test FLOP/);
 });
 
 test('a recovery payment must match the original channel in a finalized block', async () => {

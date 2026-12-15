@@ -116,6 +116,21 @@ export function temporaryTestnetError(code) {
   return /^(TIMEOUT|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|ENETUNREACH|EHOSTUNREACH|UND_ERR_(CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|SOCKET)|HTTP_(408|425|429|5\d\d)|FAUCET_HTTP_(408|425|429|5\d\d))$/.test(code ?? '');
 }
 
+export function testnetRpcDisconnected(error) {
+  const url = RPC.replace('https:', 'wss:').replace(/\/$/, '');
+  // WsProvider can reject an in-flight call on close or reject a new call while disconnected.
+  const prefix = `disconnected from ${url}`;
+  const seen = new Set();
+  for (let cause = error; cause instanceof Error && !seen.has(cause); cause = cause.cause) {
+    seen.add(cause);
+    if (/^WebSocket is not connected(?:\r?\n|$)/.test(cause.message)) return true;
+    if (cause.message.startsWith(prefix) && /^\/?: (?:1001|1005|1006|1011|1012|1013|1014)::/.test(cause.message.slice(prefix.length))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const read = async (service, url, options) => {
   let result;
   for (let attempt = 0; attempt < 2; attempt++) {

@@ -13,7 +13,7 @@ import { decryptBackup, encryptBackup } from './wallet-backup.mjs';
 import { importWallet, unlockWallet, walletId } from './local-wallet.mjs';
 import {
   accountBytes, burnerAddress, challenge, preflight, signClaim, submitClaim,
-  TestnetError, temporaryTestnetError, validateMobileSignature,
+  TestnetError, temporaryTestnetError, testnetRpcDisconnected, validateMobileSignature,
 } from './testnet.mjs';
 
 const RETRY_PENDING = 60_000;
@@ -748,9 +748,13 @@ export class Automation {
       if (mode === 'live') await this.liveStep(run);
       else await this.inferenceStep(run);
     } catch (error) {
+      const rpcDisconnected = mode === 'inference' && run.options.route === 'direct' && testnetRpcDisconnected(error);
       let description = error.path
         ? 'Could not read or save the local runner data (' + error.code + ').'
         : String(error.message).replace(/flop_[A-Za-z0-9_-]{12,512}/g, '[gateway key removed]');
+      if (rpcDisconnected) {
+        description = 'The connection to the FLOP Testnet RPC dropped.';
+      }
       if (error.code === 'RUNTIME_INCOMPATIBLE') {
         const version = /Unsupported runtime spec version (\d+)/i.exec(description)?.[1];
         description = 'FLOP updated the testnet' + (version ? ' to runtime ' + version : '') +
@@ -760,7 +764,7 @@ export class Automation {
       if (run.options?.prompt) description = description.replaceAll(run.options.prompt, '[manual prompt omitted]');
       const firstReport = run.issue !== description;
       run.issue = description;
-      run.issueCode = error.code ?? null;
+      run.issueCode = rpcDisconnected ? 'INFERENCE_RPC_UNREACHABLE' : error.code ?? null;
       if (mode === 'inference' && run.active && !run.options.manual && error.code === 'RUNTIME_INCOMPATIBLE' && !this.claim.inference) {
         run.status = 'Runtime update required';
         this.traceInference(run, 'Waiting', description, { code: error.code });
@@ -799,10 +803,10 @@ export class Automation {
         return;
       }
       if (mode === 'inference' && run.active && !run.options.manual && !this.claim.inference && !error.refunded &&
-          (temporaryTestnetError(error.code) || /^(MINER_HTTP_(429|5\d\d)|MINER_UNREACHABLE|INFERENCE_RPC_UNREACHABLE)$/.test(error.code ?? ''))) {
+          (temporaryTestnetError(run.issueCode) || /^(MINER_HTTP_(429|5\d\d)|MINER_UNREACHABLE|INFERENCE_RPC_UNREACHABLE)$/.test(run.issueCode ?? ''))) {
         run.status = 'Waiting for testnet';
-        this.traceInference(run, 'Waiting', description, { code: error.code });
-        this.report('inference', 'waiting', description, error.code);
+        this.traceInference(run, 'Waiting', description, { code: run.issueCode });
+        this.report('inference', 'waiting', description, run.issueCode);
         if (firstReport) this.record('live', 'error', description);
         this.schedule('inference', RETRY_STATUS_MAX);
         return;
@@ -828,6 +832,7 @@ export class Automation {
     const { route, resume, manual, drain, cap, costMicros, budgetMicros } = run.options;
     if (resume || claim.gatewayRequest) return this.reconcileGateway(run, claim);
     if (claim.inference) return this.reconcileMiner(run, claim);
+    run.openingFeeQuote = null;
     if (route === 'direct' && !manual && this.testnetRuntime?.state.status === 'update_required') {
       const runtime = await this.testnetRuntime.check();
       if (runtime.status === 'update_required') {
@@ -900,7 +905,9 @@ export class Automation {
 
   waitForOpeningFee(run) {
     const ceiling = run.options.openingPolicy.openingFeeCeiling;
+    const quote = run.openingFeeQuote;
     const detail = ceiling == null ? 'The FLOP SDK flagged a high fee multiplier. Waiting for a lower quote.'
+      : quote ? `The opening fee quote for ${quote.miner} is ${quote.fee} test FLOP. Your ceiling is ${ceiling} test FLOP.`
       : `The estimated opening fee exceeds your ${ceiling} test FLOP ceiling. Waiting for a lower quote.`;
     this.waitForOpening(run, 'Waiting for lower fees', 'INFERENCE_OPENING_FEE_LIMIT', detail);
     return true;
@@ -1067,7 +1074,7 @@ export class Automation {
         },
       });
     } catch (error) {
-      detail += ' ' + error.message;
+      detail += testnetRpcDisconnected(error) ? ' The connection to the FLOP Testnet RPC dropped.' : ' ' + error.message;
     }
     if (!result || result.waiting) {
       detail = result?.detail ?? detail;
@@ -1405,7 +1412,10 @@ export class Automation {
     });
     if (via === 'offer' && result?.rejection && !result.reported) onOfferRejected(miner, result.rejection);
     if (result?.noOffer) return 'no offer';
-    if (result?.feeLimited) return 'fee limit';
+    if (result?.feeLimited) {
+      if (result.rejection?.openingFee) run.openingFeeQuote = { miner: minerLabel, fee: result.rejection.openingFee };
+      return 'fee limit';
+    }
     if (result?.needsFunds) {
       run.issueCode = 'INFERENCE_FUNDS_LOW';
       const message = 'The finalized wallet balance cannot cover the next session and opening fee.' +

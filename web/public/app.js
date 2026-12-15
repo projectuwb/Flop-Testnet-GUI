@@ -573,7 +573,7 @@ el('copy-diagnostics').onclick = async () => {
       ...live.events.slice(0, 10).map(event => new Date(event.time).toISOString() + ' · ' + event.level + ' · ' + event.message +
         (event.tx ? ' · transaction ' + event.tx : '')),
     ] : []),
-  ].join('\n');
+  ].join('\n').replace(/\r?\nFailed WS Request:[^\r\n]*/g, '');
   try {
     await navigator.clipboard.writeText(report);
     text('copy-diagnostics', 'Copied');
